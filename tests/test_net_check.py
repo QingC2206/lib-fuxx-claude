@@ -13,6 +13,7 @@ import struct
 import sys
 import threading
 import unittest
+import urllib.error
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -48,15 +49,15 @@ def stun_packet(address=EXIT.ip, xor=True, cookie=0x2112A442, transaction=TX):
 def run_webrtc(udp_items=(), tcp_items=None, extra=(), exit_info=EXIT, countries=None):
     tcp_list = list(udp_items) if tcp_items is None else list(tcp_items)
 
-    def udp_probe(host, port, timeout, label):
+    def udp_probe(host, port, timeout, label, *_):
         return net.StunProbeResult(label, transport="udp", candidates=list(udp_items),
                                    responses=sum(i.candidate_type == "srflx" for i in udp_items))
 
-    def tcp_probe(host, port, timeout, label):
+    def tcp_probe(host, port, timeout, label, *_):
         return net.StunProbeResult(label, transport="tcp", candidates=list(tcp_list),
                                    responses=sum(i.candidate_type == "srflx" for i in tcp_list))
 
-    def attribution(ip, timeout):
+    def attribution(ip, timeout, *_):
         value = (countries or {}).get(ip, "US")
         if isinstance(value, Exception):
             return net.IPAttribution(ip=ip, error=str(value))
@@ -158,13 +159,65 @@ class ExitPurityAndRetryTests(OfflineCase):
             return 200, '{"ip":"8.8.8.8"}', 5.0, False
 
         with patch.object(net, "_fetch_url_once", side_effect=once):
-            status, body, _, _ = _REAL_FETCH_URL_WITH_FAMILY("https://ipinfo.io/json")
+            status, body, _, _ = _REAL_FETCH_URL_WITH_FAMILY(
+                "https://ipinfo.io/json", backoff_seconds=0
+            )
         self.assertEqual(status, 200)
         self.assertEqual(len(calls), 2)
         self.assertIn("8.8.8.8", body)
         self.assertTrue(net._is_transient_reset(ssl.SSLEOFError("eof")))
         self.assertTrue(net._is_transient_reset(ConnectionResetError("reset")))
         self.assertFalse(net._is_transient_reset(TimeoutError("timeout")))
+
+    def test_retryable_http_status_codes_retry_before_returning(self):
+        statuses = [502, 429, 200]
+        calls = []
+
+        def once(url, **kwargs):
+            code = statuses[len(calls)]
+            calls.append(code)
+            return code, '{"ip":"8.8.8.8"}', 5.0, False
+
+        with patch.object(net, "_fetch_url_once", side_effect=once):
+            status, _, _, _ = _REAL_FETCH_URL_WITH_FAMILY(
+                "https://ipinfo.io/json", retries=2, backoff_seconds=0
+            )
+        self.assertEqual(status, 200)
+        self.assertEqual(calls, [502, 429, 200])
+
+    def test_cold_start_ssl_handshake_timeout_retries_only_when_opted_in(self):
+        handshake_timeout = urllib.error.URLError(
+            TimeoutError("_ssl.c:1064: The handshake operation timed out")
+        )
+        self.assertTrue(net._is_timeout_error(handshake_timeout))
+
+        # 默认不重试 TimeoutError（确保已关闭的 IPv6 探测快速结束）
+        calls_default = []
+        with patch.object(net, "_fetch_url_once", side_effect=lambda *a, **kw: (calls_default.append(1), (_ for _ in ()).throw(handshake_timeout))):
+            with self.assertRaises(urllib.error.URLError):
+                _REAL_FETCH_URL_WITH_FAMILY(
+                    "https://v6.ipinfo.io/json", retry_on_timeout=False, backoff_seconds=0
+                )
+        self.assertEqual(len(calls_default), 1)
+
+        # 开启 retry_on_timeout=True 时（Claude trace 与主出口），连续两次冷启动握手超时后第 3 轮恢复
+        calls_optin = []
+
+        def cold_then_warm(url, **kwargs):
+            calls_optin.append(kwargs.get("timeout"))
+            if len(calls_optin) <= 2:
+                raise handshake_timeout
+            return 200, "ip=8.8.8.8\nloc=US\ncolo=LAX\nwarp=off\n", 1200.0, False
+
+        with patch.object(net, "_fetch_url_once", side_effect=cold_then_warm), \
+             patch.object(net, "fetch_url_with_family", side_effect=_REAL_FETCH_URL_WITH_FAMILY), \
+             patch.object(net.time, "sleep"):
+            info = net.probe_claude_trace_endpoint(
+                "https://api.anthropic.com/cdn-cgi/trace", timeout=7.0, retries=2
+            )
+        self.assertTrue(info.success)
+        self.assertEqual(info.ip, "8.8.8.8")
+        self.assertEqual(calls_optin, [9.0, 9.0, 9.0])
 
 
 class ClaudeRoutingTests(OfflineCase):
@@ -287,6 +340,21 @@ class StunParserTests(OfflineCase):
         self.assertTrue(any(c.address == EXIT.ip and c.candidate_type == "srflx" for c in report.candidates))
         sock.close.assert_called_once()
 
+    def test_tcp_stun_retries_on_cold_start_timeout(self):
+        first, second = Mock(), Mock()
+        first.connect.side_effect = TimeoutError("cold tcp stun timeout")
+        second.recv.side_effect = [stun_packet()[:20], stun_packet()[20:]]
+        addr = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.0.5", 443))]
+        with patch.object(net.socket, "getaddrinfo", return_value=addr), \
+             patch.object(net.socket, "socket", side_effect=[first, second]), \
+             patch.object(net, "build_stun_binding_request", return_value=(b"request", TX)), \
+             patch.object(net.time, "sleep"):
+            report = net.query_tcp_stun("stun.nextcloud.com", 443, timeout=7.0, retries=1)
+        self.assertEqual(report.responses, 1)
+        self.assertEqual(report.errors, [])
+        first.close.assert_called_once()
+        second.close.assert_called_once()
+
     def test_failed_address_does_not_skip_other_address_in_family(self):
         first, second = Mock(), Mock()
         for sock in (first, second):
@@ -328,12 +396,12 @@ class WebrtcTests(OfflineCase):
         self.assertIn("TCP", report.summary)
 
     def test_partial_udp_stun_success_passes_when_all_observed_ips_are_us(self):
-        def udp_probe(host, port, timeout, label):
+        def udp_probe(host, port, timeout, label, *_):
             if host == "stun.cloudflare.com":
                 return net.StunProbeResult(label, "udp", [candidate(EXIT.ip)], 1)
             return net.StunProbeResult(label, "udp", errors=["timeout"])
 
-        def tcp_probe(host, port, timeout, label):
+        def tcp_probe(host, port, timeout, label, *_):
             return net.StunProbeResult(label, "tcp", errors=["timeout"])
 
         with patch.object(net, "query_single_stun", side_effect=udp_probe), \
@@ -344,12 +412,12 @@ class WebrtcTests(OfflineCase):
         self.assertIn("UDP 1/", report.summary)
 
     def test_domestic_stun_leak_fails_even_when_tcp_or_other_stun_is_us(self):
-        def udp_probe(host, port, timeout, label):
+        def udp_probe(host, port, timeout, label, *_):
             if label == "cn-miwifi-udp":
                 return net.StunProbeResult(label, "udp", [candidate("114.114.114.114", "srflx", "stun:cn-miwifi-udp")], 1)
             return net.StunProbeResult(label, "udp", errors=["timeout"])
 
-        def tcp_probe(host, port, timeout, label):
+        def tcp_probe(host, port, timeout, label, *_):
             return net.StunProbeResult(label, "tcp", [candidate(EXIT.ip, "srflx", f"stun-tcp:{label}")], 1)
 
         with patch.object(net, "query_single_stun", side_effect=udp_probe), \
@@ -663,8 +731,9 @@ class DNSTests(OfflineCase):
 
 class DNSResolverSamplingTests(OfflineCase):
     def probe(self, snapshots=None, countries=None, mismatched_session=False,
-              used_proxy=False, ipinfo_countries=None):
+              used_proxy=False, ipinfo_countries=None, retries=0, sample_count=None):
         snapshots = snapshots if snapshots is not None else [{EXIT.ip: i + 1} for i in range(4)]
+        requested = len(snapshots) if sample_count is None else sample_count
         countries = countries or {}
         ipinfo_countries = ipinfo_countries or {}
         calls, metadata_calls = [], []
@@ -704,8 +773,9 @@ class DNSResolverSamplingTests(OfflineCase):
                 return 200, json.dumps({"ip": ip, "country": val, "org": "AS13335 Cloudflare, Inc."}), 1.0, False
             raise AssertionError(f"unexpected URL: {url}")
 
-        with patch.object(net, "fetch_url_with_family", side_effect=fetch):
-            report = net.probe_dns_resolvers(timeout=3.0, sample_count=len(snapshots))
+        with patch.object(net, "fetch_url_with_family", side_effect=fetch), \
+             patch.object(net.time, "sleep"):
+            report = net.probe_dns_resolvers(timeout=3.0, sample_count=requested, retries=retries)
         return report, calls, metadata_calls
 
     def test_unique_labels_share_one_40_character_session(self):
@@ -735,11 +805,26 @@ class DNSResolverSamplingTests(OfflineCase):
         self.assertEqual(report.successful_samples, 2)
 
     def test_insufficient_successful_samples_still_warns(self):
-        # 4 轮仅 1 轮成功 -> 证据不足警告
+        # 关闭补偿重试时，4 轮仅 1 轮成功 -> 证据不足警告
         snapshots = [TimeoutError("1"), TimeoutError("2"), TimeoutError("3"), {EXIT.ip: 1}]
-        report, _, _ = self.probe(snapshots)
+        report, _, _ = self.probe(snapshots, retries=0)
         self.assertEqual(report.status, net.WARN)
         self.assertEqual(report.successful_samples, 1)
+
+    def test_compensating_retry_wave_recovers_from_cold_start_batch(self):
+        # 首波 4 轮中有 3 轮冷启动超时（仅 1/4 < 2），开启 retries=1 后自动按需补发 1 轮同会话采样恢复通过
+        snapshots = [
+            TimeoutError("cold 1"), TimeoutError("cold 2"), TimeoutError("cold 3"), {EXIT.ip: 1},
+            {EXIT.ip: 2},
+        ]
+        report, calls, _ = self.probe(snapshots, retries=1, sample_count=4)
+        self.assertEqual(report.status, net.PASS)
+        self.assertEqual(report.successful_samples, 2)
+        self.assertEqual(len(calls), 5)
+        for url, _ in calls:
+            label = urlsplit(url).hostname.split(".")[0]
+            self.assertTrue(label.startswith(report.session + "-"))
+            self.assertEqual(label.count("-"), 1)
 
     def test_ipinfo_fallback_recovers_from_ipleak_rate_limit(self):
         report, _, _ = self.probe(
@@ -1002,6 +1087,14 @@ class CliTests(OfflineCase):
             with self.subTest(value=value), self.assertRaises(argparse.ArgumentTypeError):
                 net.dns_sample_count(value)
         self.assertEqual(net.dns_sample_count("5"), 5)
+
+    def test_retry_count_is_bounded(self):
+        for value in ("-1", "6", "abc"):
+            with self.subTest(value=value), self.assertRaises((argparse.ArgumentTypeError, ValueError)):
+                net.retry_count(value)
+        self.assertEqual(net.retry_count("0"), 0)
+        self.assertEqual(net.retry_count("2"), 2)
+        self.assertEqual(net.retry_count("5"), 5)
 
 
 if __name__ == "__main__":

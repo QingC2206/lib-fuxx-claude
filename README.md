@@ -78,7 +78,7 @@ bash install.sh --prefix "$HOME/.local" --no-path
 ```sh
 ccguard-check
 ccguard-check --json
-ccguard-check --timeout 6 --dns-samples 4
+ccguard-check --timeout 7 --retries 2 --dns-samples 4
 ccguard-check --warn-datacenter
 ccguard-check --proxy http://127.0.0.1:7890
 ccguard-check --help
@@ -106,7 +106,7 @@ IPv6 按“路由器已关闭 IPv6”的个人设置处理：本机明确无 IPv
 
 这些结果只代表本次采样，不保证浏览器、所有应用或后续网络状态一致，也不代表 Claude 服务一定接受该出口。脚本不自动采集浏览器 ICE 或独立安全 DNS；DoH 查询仅作辅助诊断。DNS 采样不使用 HTTP 代理，仍受系统解析和 TUN 路由影响。检查会访问第三方 IP、DNS 和 STUN 服务。
 
-`--timeout` 是每次网络操作的超时（默认 `5.0` 秒），不是整次检查的总时限；JSON 报告使用 `schema_version=4`。
+`--timeout` 是每次网络操作的基础超时（默认 `7.0` 秒，Claude 专属链路与跨洋 DNS 采样自动放宽至 `8.5～9.0` 秒），`--retries` 控制冷启动握手超时或瞬态抖动的指数退避重试次数（默认 `2` 次，已关闭路由的 IPv6 探测保持快速跳过）；JSON 报告使用 `schema_version=4`。
 
 ## 启动 Claude
 

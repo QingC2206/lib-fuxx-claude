@@ -134,7 +134,10 @@ NORMAL_COUNTRY = "US"
 BLOCKED_COUNTRIES = frozenset({"CN", "HK"})
 REGION_POLICY = "US 正常；CN/HK 报错；其他地区、归属未知或分流异常警告"
 DNS_DEFAULT_SAMPLES = 4
-DEFAULT_TIMEOUT = 5.0
+DEFAULT_TIMEOUT = 7.0
+DEFAULT_RETRIES = 2
+RETRY_BACKOFF_BASE = 0.25
+RETRYABLE_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 SCHEMA_VERSION = 4
 
 # ISO 3166-1 alpha-2；服务返回未知/占位代码时不能把它算作“其他地区”放行。
@@ -458,6 +461,17 @@ def _is_transient_reset(exc: BaseException) -> bool:
     return False
 
 
+def _is_timeout_error(exc: BaseException) -> bool:
+    """识别 Python 3.10+ 将 SSL 握手超时 (_ssl.c: The handshake operation timed out) 归入的 TimeoutError。"""
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return True
+    if isinstance(exc, urllib.error.URLError) and isinstance(
+        exc.reason, (TimeoutError, socket.timeout)
+    ):
+        return True
+    return False
+
+
 def _fetch_url_once(
     url: str,
     headers: Optional[Dict[str, str]] = None,
@@ -557,9 +571,17 @@ def _fetch_url_once(
 
     opener = urllib.request.build_opener(*handlers)
     req = urllib.request.Request(url, headers=req_headers, method="GET")
-    with opener.open(req, timeout=timeout) as resp:
-        body = resp.read().decode("utf-8", errors="replace")
-        status_code = getattr(resp, "status", 200)
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+            status_code = getattr(resp, "status", 200)
+    except urllib.error.HTTPError as http_err:
+        try:
+            body = http_err.read().decode("utf-8", errors="replace")
+        except Exception:
+            body = ""
+        latency_ms = (time.perf_counter() - start) * 1000.0
+        return http_err.code, body, latency_ms, used_proxy
     latency_ms = (time.perf_counter() - start) * 1000.0
     return status_code, body, latency_ms, used_proxy
 
@@ -571,24 +593,37 @@ def fetch_url_with_family(
     family: int = socket.AF_UNSPEC,
     proxy_url: Optional[str] = None,
     bypass_system_proxy: bool = False,
+    retry_on_timeout: bool = False,
+    retries: int = DEFAULT_RETRIES,
+    backoff_seconds: float = RETRY_BACKOFF_BASE,
 ) -> Tuple[int, str, float, bool]:
     """
-    发送 HTTP/HTTPS 请求，支持严格指定 IPv4/IPv6 地址族或代理控制。
-    遇到链式代理偶发的 TLS 非预期 EOF 或连接重置时自动重试 1 次。
+    发送 HTTP/HTTPS 请求，支持严格指定 IPv4/IPv6 地址族、代理控制与指数退避重试：
+    - 对链式代理偶发的 TLS EOF / 连接重置，以及 HTTP 408/429/5xx 瞬态状态码自动重试；
+    - 当 retry_on_timeout=True 时，对 Fake-IP 冷启动常见的 TLS/连接超时也自动重试。
     返回: (status_code, body_text, latency_ms, used_proxy)
     """
-    try:
-        return _fetch_url_once(
-            url, headers=headers, timeout=timeout, family=family,
-            proxy_url=proxy_url, bypass_system_proxy=bypass_system_proxy,
-        )
-    except Exception as first_exc:
-        if not _is_transient_reset(first_exc):
-            raise
-        return _fetch_url_once(
-            url, headers=headers, timeout=timeout, family=family,
-            proxy_url=proxy_url, bypass_system_proxy=bypass_system_proxy,
-        )
+    max_retries = max(0, retries)
+    for attempt in range(max_retries + 1):
+        try:
+            status_code, body, latency_ms, used_proxy = _fetch_url_once(
+                url, headers=headers, timeout=timeout, family=family,
+                proxy_url=proxy_url, bypass_system_proxy=bypass_system_proxy,
+            )
+            if status_code in RETRYABLE_HTTP_STATUSES and attempt < max_retries:
+                if backoff_seconds > 0:
+                    time.sleep(backoff_seconds * (2 ** attempt))
+                continue
+            return status_code, body, latency_ms, used_proxy
+        except Exception as exc:
+            should_retry = _is_transient_reset(exc) or (
+                retry_on_timeout and _is_timeout_error(exc)
+            )
+            if not should_retry or attempt >= max_retries:
+                raise
+            if backoff_seconds > 0:
+                time.sleep(backoff_seconds * (2 ** attempt))
+    raise RuntimeError("unreachable")
 
 
 def decode_chunked(data: bytes) -> bytes:
@@ -708,6 +743,7 @@ def detect_exit_ip(
     bypass_system_proxy: bool = False,
     proxy_url: Optional[str] = None,
     timeout: float = DEFAULT_TIMEOUT,
+    retries: int = DEFAULT_RETRIES,
 ) -> ExitInfo:
     """
     获取出口 IP 及归属信息：
@@ -715,6 +751,8 @@ def detect_exit_ip(
     2. 失败时使用 Cloudflare trace 兜底 (1.1.1.1 / [2606:4700:4700::1111] / cloudflare.com)
     """
     family = socket.AF_INET6 if prefer_v6 else socket.AF_INET
+    effective_timeout = (max(timeout, 8.0) if not prefer_v6 and timeout >= 5.0 else timeout)
+    effective_retries = 0 if prefer_v6 else retries
     if prefer_v6:
         ipinfo_urls = ["https://v6.ipinfo.io/json"]
         cf_urls = [
@@ -730,16 +768,18 @@ def detect_exit_ip(
 
     errors: List[str] = []
 
-    # 1. ipinfo.io 优先
+    # 1. ipinfo.io 优先（IPv4 主出口允许冷启动超时重试，IPv6 默认保持快速失败）
     for url in ipinfo_urls:
         try:
             status, body, latency, used_proxy = fetch_url_with_family(
                 url,
                 headers={"Accept": "application/json"},
-                timeout=timeout,
+                timeout=effective_timeout,
                 family=family,
                 proxy_url=proxy_url,
                 bypass_system_proxy=bypass_system_proxy,
+                retry_on_timeout=not prefer_v6,
+                retries=effective_retries,
             )
             if 200 <= status < 300:
                 info = parse_ipinfo_payload(body, latency, used_proxy)
@@ -760,10 +800,12 @@ def detect_exit_ip(
         try:
             status, body, latency, used_proxy = fetch_url_with_family(
                 url,
-                timeout=timeout,
+                timeout=effective_timeout,
                 family=family,
                 proxy_url=proxy_url,
                 bypass_system_proxy=bypass_system_proxy,
+                retry_on_timeout=not prefer_v6,
+                retries=min(effective_retries, 1),
             )
             if 200 <= status < 300:
                 info = parse_cf_trace_payload(body, latency, used_proxy)
@@ -785,10 +827,14 @@ def detect_exit_ip(
     )
 
 
-def lookup_ip_attribution(ip_str: str, timeout: float = DEFAULT_TIMEOUT) -> IPAttribution:
+def lookup_ip_attribution(
+    ip_str: str,
+    timeout: float = DEFAULT_TIMEOUT,
+    retries: int = DEFAULT_RETRIES,
+) -> IPAttribution:
     """
     核验查询 IP 与回传 IP 一致，只使用 country_code，不使用注册地。
-    主源为 ipleak.net/json，遇到 429 限流或超时自动回退 ipinfo.io/{ip}/json。
+    主源为 ipleak.net/json，支持瞬态/超时重试，失败后自动回退 ipinfo.io/{ip}/json。
     """
     result = IPAttribution(ip=ip_str)
     try:
@@ -801,13 +847,19 @@ def lookup_ip_attribution(ip_str: str, timeout: float = DEFAULT_TIMEOUT) -> IPAt
         result.error = f"{type(exc).__name__}: {exc}"
         return result
 
+    effective_timeout = max(timeout, 7.5) if timeout >= 5.0 else timeout
+    per_source_retries = min(max(0, retries), 1)
     errors: List[str] = []
 
     # 1. 主源：ipleak.net
     ipleak_url = f"https://ipleak.net/json/{urllib.parse.quote(canonical, safe=':')}"
     try:
         status, body, _, _ = fetch_url_with_family(
-            ipleak_url, headers={"Accept": "application/json"}, timeout=timeout
+            ipleak_url,
+            headers={"Accept": "application/json"},
+            timeout=effective_timeout,
+            retry_on_timeout=True,
+            retries=per_source_retries,
         )
         if not 200 <= status < 300:
             raise ValueError(f"HTTP {status}")
@@ -833,7 +885,11 @@ def lookup_ip_attribution(ip_str: str, timeout: float = DEFAULT_TIMEOUT) -> IPAt
     ipinfo_url = f"https://ipinfo.io/{urllib.parse.quote(canonical, safe=':')}/json"
     try:
         status, body, _, _ = fetch_url_with_family(
-            ipinfo_url, headers={"Accept": "application/json"}, timeout=timeout
+            ipinfo_url,
+            headers={"Accept": "application/json"},
+            timeout=effective_timeout,
+            retry_on_timeout=True,
+            retries=per_source_retries,
         )
         if not 200 <= status < 300:
             raise ValueError(f"HTTP {status}")
@@ -868,11 +924,22 @@ def probe_claude_trace_endpoint(
     url: str,
     proxy_url: Optional[str] = None,
     timeout: float = DEFAULT_TIMEOUT,
+    retries: int = DEFAULT_RETRIES,
 ) -> ExitInfo:
-    """按应用默认协议栈访问 Claude 域名上的 Cloudflare trace，还原真实访问路径。"""
+    """
+    按应用默认协议栈访问 Claude 域名上的 Cloudflare trace。
+    软路由 Fake-IP 长时间闲置后首次访问需完成「远端 DoH 解析 + 链式隧道唤醒 + 跨洋 TLS 握手」，
+    因此使用宽裕的单次超时窗口（默认至少 9.0s）并配合指数退避重试。
+    """
+    effective_timeout = max(timeout, 9.0) if timeout >= 5.0 else timeout
     try:
         status, body, latency, used_proxy = fetch_url_with_family(
-            url, timeout=timeout, family=socket.AF_UNSPEC, proxy_url=proxy_url,
+            url,
+            timeout=effective_timeout,
+            family=socket.AF_UNSPEC,
+            proxy_url=proxy_url,
+            retry_on_timeout=True,
+            retries=retries,
         )
         if 200 <= status < 300:
             return parse_cf_trace_payload(body, latency, used_proxy)
@@ -885,6 +952,7 @@ def check_claude_routing(
     v4_exit: ExitInfo,
     proxy_url: Optional[str] = None,
     timeout: float = DEFAULT_TIMEOUT,
+    retries: int = DEFAULT_RETRIES,
 ) -> ClaudeRouteReport:
     """
     对标 cleanip.io/claude 与 ip.net.coffee/claude：
@@ -895,7 +963,7 @@ def check_claude_routing(
     probes: Dict[str, ExitInfo] = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(CLAUDE_TRACE_ENDPOINTS)) as pool:
         futures = {
-            name: pool.submit(probe_claude_trace_endpoint, url, proxy_url, timeout)
+            name: pool.submit(probe_claude_trace_endpoint, url, proxy_url, timeout, retries)
             for name, url in CLAUDE_TRACE_ENDPOINTS
         }
         for name, future in futures.items():
@@ -1083,7 +1151,7 @@ def query_single_stun(
 
     seen = set()
     completed_families = set()
-    attempt_timeout = min(timeout, 1.4) if retries > 0 and timeout > 1.4 else timeout
+    attempt_timeout = min(timeout, 1.8) if retries > 0 and timeout > 1.8 else timeout
     for af, socktype, proto, _, sockaddr in addresses:
         key = (af, sockaddr)
         if key in seen or af in completed_families:
@@ -1147,9 +1215,10 @@ def query_single_stun(
 
 
 def query_tcp_stun(
-    host: str, port: int, timeout: float = 3.5, label: str = "",
+    host: str, port: int, timeout: float = DEFAULT_TIMEOUT, label: str = "",
+    retries: int = DEFAULT_RETRIES,
 ) -> StunProbeResult:
-    """RFC 5389 TCP STUN 探测：在 UDP 被代理阻断时核验 TCP ICE 候选出口。"""
+    """RFC 5389 TCP STUN 探测：在 UDP 被代理阻断时核验 TCP ICE 候选出口，支持冷启动重试。"""
     result = StunProbeResult(server=label or f"{host}:{port}", transport="tcp")
     try:
         addresses = socket.getaddrinfo(host, port, socket.AF_UNSPEC, socket.SOCK_STREAM)
@@ -1157,6 +1226,8 @@ def query_tcp_stun(
         result.errors.append(f"DNS 失败: {exc}")
         return result
 
+    effective_timeout = max(timeout, 7.5) if timeout >= 5.0 else timeout
+    max_attempts = max(1, min(retries, 2) + 1)
     seen = set()
     completed_families = set()
     for af, socktype, proto, _, sockaddr in addresses:
@@ -1171,35 +1242,43 @@ def query_tcp_stun(
                 address=resolved_ip, port=port, candidate_type="dns-resolved",
                 source=f"DNS({host})", category=category, ip_version=version,
             ))
-        sock = None
-        try:
-            sock = socket.socket(af, socktype, proto)
-            sock.settimeout(timeout)
-            sock.connect(sockaddr)
-            packet, transaction = build_stun_binding_request()
-            sock.sendall(packet)
-            raw_reply = recv_stun_tcp_message(sock)
-            parsed = parse_stun_binding_response(raw_reply, transaction)
-            if parsed is None:
-                result.errors.append(f"{resolved_ip}: 无效 TCP STUN 响应")
-                continue
-            address, mapped_port = parsed
-            mapped_category, mapped_version = classify_address(address)
-            if mapped_category != "PUBLIC":
-                result.errors.append(f"{resolved_ip}: TCP STUN 映射地址不是公网地址 ({address})")
-                continue
-            result.responses += 1
-            completed_families.add(af)
-            result.candidates.append(CandidateItem(
-                address=address, port=mapped_port, candidate_type="srflx",
-                source=f"stun-tcp:{result.server}", category=mapped_category,
-                ip_version=mapped_version,
-            ))
-        except Exception as exc:
-            result.errors.append(f"{resolved_ip}: {type(exc).__name__}: {exc}")
-        finally:
-            if sock is not None:
-                sock.close()
+        last_err: Optional[str] = None
+        for attempt in range(max_attempts):
+            sock = None
+            try:
+                sock = socket.socket(af, socktype, proto)
+                sock.settimeout(effective_timeout)
+                sock.connect(sockaddr)
+                packet, transaction = build_stun_binding_request()
+                sock.sendall(packet)
+                raw_reply = recv_stun_tcp_message(sock)
+                parsed = parse_stun_binding_response(raw_reply, transaction)
+                if parsed is None:
+                    last_err = f"{resolved_ip}: 无效 TCP STUN 响应"
+                    break
+                address, mapped_port = parsed
+                mapped_category, mapped_version = classify_address(address)
+                if mapped_category != "PUBLIC":
+                    last_err = f"{resolved_ip}: TCP STUN 映射地址不是公网地址 ({address})"
+                    break
+                result.responses += 1
+                completed_families.add(af)
+                result.candidates.append(CandidateItem(
+                    address=address, port=mapped_port, candidate_type="srflx",
+                    source=f"stun-tcp:{result.server}", category=mapped_category,
+                    ip_version=mapped_version,
+                ))
+                last_err = None
+                break
+            except Exception as exc:
+                last_err = f"{resolved_ip}: {type(exc).__name__}: {exc}"
+                if attempt + 1 < max_attempts:
+                    time.sleep(RETRY_BACKOFF_BASE * (2 ** attempt))
+            finally:
+                if sock is not None:
+                    sock.close()
+        if last_err is not None:
+            result.errors.append(last_err)
     if not addresses:
         result.errors.append("DNS 未返回地址")
     return result
@@ -1259,6 +1338,7 @@ def check_webrtc_leak(
     v4_exit: ExitInfo,
     extra_candidates: Optional[List[str]] = None,
     timeout: float = DEFAULT_TIMEOUT,
+    retries: int = DEFAULT_RETRIES,
 ) -> WebRTCReport:
     """
     核验 UDP STUN（含国外、直连 IP 与国内 STUN 防漏探测）、TCP STUN 及外部 ICE 样本：
@@ -1269,17 +1349,18 @@ def check_webrtc_leak(
     udp_targets = [(host, port, f"{host}:{port}") for host, port in STUN_SERVERS]
     udp_targets.extend(DIRECT_IP_STUN_SERVERS)
     tcp_targets = list(TCP_STUN_SERVERS)
+    udp_retries = 1 if retries > 0 else 0
 
     probes: List[StunProbeResult] = []
     total_workers = max(1, len(udp_targets) + len(tcp_targets))
     with concurrent.futures.ThreadPoolExecutor(max_workers=total_workers) as pool:
         udp_futures = [
-            (target, pool.submit(query_single_stun, h, p, timeout, label))
+            (target, pool.submit(query_single_stun, h, p, timeout, label, udp_retries))
             for target in udp_targets
             for h, p, label in [target]
         ]
         tcp_futures = [
-            (target, pool.submit(query_tcp_stun, h, p, timeout, label))
+            (target, pool.submit(query_tcp_stun, h, p, timeout, label, retries))
             for target in tcp_targets
             for h, p, label in [target]
         ]
@@ -1350,7 +1431,7 @@ def check_webrtc_leak(
     missing = sorted(set(public_items) - set(attributions))
     if missing:
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(missing))) as pool:
-            pending = [(ip, pool.submit(lookup_ip_attribution, ip, timeout)) for ip in missing]
+            pending = [(ip, pool.submit(lookup_ip_attribution, ip, timeout, retries)) for ip in missing]
             for ip, future in pending:
                 try:
                     attributions[ip] = future.result()
@@ -1422,12 +1503,20 @@ def check_webrtc_leak(
 # 模块 4: 本机 IPv6 路径与代理远端 IPv6 分开记录
 # ============================================================================
 
-def probe_tunnel_v6_endpoint(proxy_url: Optional[str] = None, timeout: float = 2.5) -> ExitInfo:
-    """默认路径可能是 HTTP 代理或 TUN；成功不证明本机原生 IPv6 直连。"""
+def probe_tunnel_v6_endpoint(
+    proxy_url: Optional[str] = None,
+    timeout: float = 3.5,
+    retries: int = 0,
+) -> ExitInfo:
+    """默认路径可能是 HTTP 代理或 TUN；无本机路由时默认不重试超时以保持快速跳过。"""
     try:
         status, body, latency, used_proxy = fetch_url_with_family(
-            "https://v6.ipinfo.io/json", headers={"Accept": "application/json"},
-            timeout=timeout, proxy_url=proxy_url,
+            "https://v6.ipinfo.io/json",
+            headers={"Accept": "application/json"},
+            timeout=timeout,
+            proxy_url=proxy_url,
+            retry_on_timeout=retries > 0,
+            retries=retries,
         )
         if not 200 <= status < 300:
             return ExitInfo(error=f"HTTP {status}")
@@ -1442,16 +1531,18 @@ def probe_tunnel_v6_endpoint(proxy_url: Optional[str] = None, timeout: float = 2
 def check_ipv6_exposure(
     v4_exit: ExitInfo,
     proxy_url: Optional[str] = None,
-    timeout: float = 2.5,
+    timeout: float = 3.5,
+    retries: int = DEFAULT_RETRIES,
 ) -> Tuple[ExitInfo, IPv6Report]:
     """分别检查本机与默认/代理 IPv6 的地域；连通本身不判为错误。"""
     route_available = has_local_ipv6_route()
     local_v6 = ExitInfo()
+    v6_retries = min(max(0, retries), 1) if route_available is True else 0
     if route_available is not False:
         local_v6 = detect_exit_ip(
-            prefer_v6=True, bypass_system_proxy=True, timeout=timeout,
+            prefer_v6=True, bypass_system_proxy=True, timeout=timeout, retries=v6_retries,
         )
-    default_v6 = probe_tunnel_v6_endpoint(proxy_url=proxy_url, timeout=timeout)
+    default_v6 = probe_tunnel_v6_endpoint(proxy_url=proxy_url, timeout=timeout, retries=v6_retries)
     chosen = local_v6 if local_v6.success else default_v6
     statuses, errors, warnings, descriptions = [], [], [], []
     for label, info in (("本机", local_v6), ("默认/代理", default_v6)):
@@ -1507,6 +1598,7 @@ def test_single_doh_endpoint(
     url: str,
     proxy_url: Optional[str] = None,
     timeout: float = DEFAULT_TIMEOUT,
+    retries: int = DEFAULT_RETRIES,
 ) -> DoHEndpointResult:
     """
     测试单个 DoH (DNS-over-HTTPS) 端点：
@@ -1515,12 +1607,15 @@ def test_single_doh_endpoint(
     3. 校验问题匹配及 A/AAAA 记录格式
     4. 若为 o-o.myaddr.l.google.com TXT 探测，提取 edns0-client-subnet 与递归解析器出口 IP
     """
+    effective_timeout = max(timeout, 7.5) if timeout >= 5.0 else timeout
     try:
         status, body, latency, _ = fetch_url_with_family(
             url,
             headers={"Accept": "application/dns-json"},
-            timeout=timeout,
+            timeout=effective_timeout,
             proxy_url=proxy_url,
+            retry_on_timeout=True,
+            retries=min(max(0, retries), 1),
         )
         if 200 <= status < 300:
             data = json.loads(body)
@@ -1600,12 +1695,21 @@ def test_single_doh_endpoint(
         )
 
 
-def check_cf_1111_trace(proxy_url: Optional[str] = None, timeout: float = DEFAULT_TIMEOUT) -> ExitInfo:
+def check_cf_1111_trace(
+    proxy_url: Optional[str] = None,
+    timeout: float = DEFAULT_TIMEOUT,
+    retries: int = DEFAULT_RETRIES,
+) -> ExitInfo:
     """1.1.1.1 HTTPS 连接的出口样本，不能代替系统 DNS 的出口测量。"""
+    effective_timeout = max(timeout, 7.5) if timeout >= 5.0 else timeout
     try:
         status, body, latency, used_proxy = fetch_url_with_family(
-            "https://1.1.1.1/cdn-cgi/trace", timeout=timeout,
-            family=socket.AF_INET, proxy_url=proxy_url,
+            "https://1.1.1.1/cdn-cgi/trace",
+            timeout=effective_timeout,
+            family=socket.AF_INET,
+            proxy_url=proxy_url,
+            retry_on_timeout=True,
+            retries=min(max(0, retries), 1),
         )
         if 200 <= status < 300:
             return parse_cf_trace_payload(body, latency, used_proxy)
@@ -1667,41 +1771,58 @@ def parse_dns_observations(body: str, session: str) -> Tuple[Dict[str, int], Lis
     return observations, errors
 
 
-def lookup_dns_resolver(ip: str, query_count: int = 0, timeout: float = DEFAULT_TIMEOUT) -> DNSResolver:
+def lookup_dns_resolver(
+    ip: str,
+    query_count: int = 0,
+    timeout: float = DEFAULT_TIMEOUT,
+    retries: int = DEFAULT_RETRIES,
+) -> DNSResolver:
     """查询递归解析器实际地域归属（ipleak 主源 + ipinfo 兜底）。"""
-    attribution = lookup_ip_attribution(ip, timeout)
+    attribution = lookup_ip_attribution(ip, timeout, retries=retries)
     return DNSResolver(**asdict(attribution), query_count=query_count)
 
 
 def probe_dns_resolvers(
     timeout: float = DEFAULT_TIMEOUT,
     sample_count: int = DNS_DEFAULT_SAMPLES,
+    retries: int = DEFAULT_RETRIES,
 ) -> DNSResolverReport:
     """
     经本机系统解析器和当前 TUN 并发访问随机域名；不使用显式/系统 HTTP 代理。
     优化点：
     1. 并发执行采样（上限 4 线程），总耗时从 ~14s 压缩至 ~3s
-    2. 兼容单轮网络抖动或首轮异步日志延迟（过半轮次成功且无协议篡改即可判定）
+    2. 放宽跨洋随机子域名冷启动超时窗口（默认至少 8.5s），并在有效轮次不足时自动发起会话级补偿重试
     3. 归属查询限流并发并具备 ipinfo 兜底，兼容 Cloudflare/Google Anycast 邻近非禁区节点漂移
     """
     if not 1 <= sample_count <= 20:
         raise ValueError("DNS 采样次数必须在 1 到 20 之间")
     session = secrets.token_hex(20)
     report = DNSResolverReport(session=session, requested_samples=sample_count)
-    # 跨洋链式代理解析全新随机域名至欧洲权威 NS 延迟较高，适当放宽单轮下限
-    sample_timeout = max(timeout, 6.0) if timeout >= 4.0 else timeout
+    sample_timeout = max(timeout, 8.5) if timeout >= 5.0 else timeout
+    min_required = 1 if sample_count == 1 else max(2, (sample_count + 1) // 2)
 
-    hostnames = [
-        f"{session}-{index:02x}{secrets.token_hex(4)}.ipleak.net"
-        for index in range(sample_count)
-    ]
+    next_seq = 0
+
+    def _make_hostnames(count: int) -> List[str]:
+        nonlocal next_seq
+        batch = [
+            f"{session}-{(next_seq + offset):02x}{secrets.token_hex(4)}.ipleak.net"
+            for offset in range(count)
+        ]
+        next_seq += count
+        return batch
 
     def _run_one_sample(hostname: str) -> Tuple[DNSProbeSample, Dict[str, int], bool]:
         sample = DNSProbeSample(hostname=hostname)
         try:
             status, body, elapsed, used_proxy = fetch_url_with_family(
-                f"https://{hostname}/dnsdetection/", timeout=sample_timeout,
-                family=socket.AF_UNSPEC, proxy_url=None, bypass_system_proxy=True,
+                f"https://{hostname}/dnsdetection/",
+                timeout=sample_timeout,
+                family=socket.AF_UNSPEC,
+                proxy_url=None,
+                bypass_system_proxy=True,
+                retry_on_timeout=False,
+                retries=min(max(0, retries), 1),
             )
             sample.status_code = status
             sample.latency_ms = round(elapsed, 1)
@@ -1729,21 +1850,40 @@ def probe_dns_resolvers(
 
     observations: Dict[str, int] = {}
     integrity_failed = False
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, sample_count)) as pool:
-        futures = [pool.submit(_run_one_sample, host) for host in hostnames]
-        for future in futures:
-            sample, found, bad_integrity = future.result()
-            if bad_integrity:
-                integrity_failed = True
-            for ip, count in found.items():
-                observations[ip] = max(observations.get(ip, 0), count)
-            if not sample.error:
-                report.successful_samples += 1
-            report.samples.append(sample)
+
+    def _execute_batch(hosts: List[str]) -> List[DNSProbeSample]:
+        nonlocal integrity_failed
+        batch_samples: List[DNSProbeSample] = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(hosts))) as pool:
+            futures = [pool.submit(_run_one_sample, host) for host in hosts]
+            for future in futures:
+                sample, found, bad_integrity = future.result()
+                if bad_integrity:
+                    integrity_failed = True
+                for ip, count in found.items():
+                    observations[ip] = max(observations.get(ip, 0), count)
+                if not sample.error:
+                    report.successful_samples += 1
+                batch_samples.append(sample)
+        return batch_samples
+
+    report.samples.extend(_execute_batch(_make_hostnames(sample_count)))
+
+    # 若首波因冷启动导致成功轮次不足（且未发生协议完整性错误），自动按需发起同会话补偿重试
+    for wave in range(max(0, retries)):
+        if integrity_failed or report.successful_samples >= min_required:
+            break
+        needed = min_required - report.successful_samples
+        time.sleep(RETRY_BACKOFF_BASE * (2 ** wave))
+        retry_samples = _execute_batch(_make_hostnames(needed))
+        # 用成功的补偿样本替换先前超时的槽位，保持样本数语义清晰并保留剩余错误记录
+        failed_indices = [idx for idx, item in enumerate(report.samples) if item.error]
+        for slot_idx, retry_sample in zip(failed_indices, retry_samples):
+            report.samples[slot_idx] = retry_sample
 
     if observations:
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(observations))) as pool:
-            pending = [(ip, pool.submit(lookup_dns_resolver, ip, count, timeout))
+            pending = [(ip, pool.submit(lookup_dns_resolver, ip, count, timeout, retries))
                        for ip, count in sorted(observations.items())]
             for ip, future in pending:
                 try:
@@ -1800,6 +1940,7 @@ def check_dns_reachability(
     proxy_url: Optional[str] = None,
     timeout: float = DEFAULT_TIMEOUT,
     sample_count: int = DNS_DEFAULT_SAMPLES,
+    retries: int = DEFAULT_RETRIES,
 ) -> DNSReport:
     """DNS 使用统一地域规则；DoH 连通性/一致性仅作辅助诊断，不参与地域汇总。"""
     sys_ips, sys_error = [], ""
@@ -1813,7 +1954,7 @@ def check_dns_reachability(
 
     # 先执行 IPLeak 解析器采样，避免与 5 个辅助 DoH 请求同时争抢高延迟链式代理带宽
     try:
-        resolver_detection = probe_dns_resolvers(timeout, sample_count)
+        resolver_detection = probe_dns_resolvers(timeout, sample_count, retries=retries)
     except Exception as exc:
         resolver_detection = DNSResolverReport(
             summary="DNS 采样失败", requested_samples=sample_count,
@@ -1828,9 +1969,9 @@ def check_dns_reachability(
     ]
     results = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(targets) + 1) as pool:
-        futures = [pool.submit(test_single_doh_endpoint, *target, proxy_url, timeout)
+        futures = [pool.submit(test_single_doh_endpoint, *target, proxy_url, timeout, retries)
                    for target in targets]
-        trace_future = pool.submit(check_cf_1111_trace, proxy_url, timeout)
+        trace_future = pool.submit(check_cf_1111_trace, proxy_url, timeout, retries)
         for target, future in zip(targets, futures):
             try:
                 results.append(future.result())
@@ -2033,6 +2174,13 @@ def dns_sample_count(value: str) -> int:
     return result
 
 
+def retry_count(value: str) -> int:
+    result = int(value)
+    if not 0 <= result <= 5:
+        raise argparse.ArgumentTypeError("retries 必须在 0 到 5 之间")
+    return result
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="出口 IP 纯净度 / Claude 专属链路 / STUN 防漏 / IPv6 / DNS 解析器统一检查",
@@ -2048,7 +2196,9 @@ def main() -> int:
     parser.add_argument("--candidate", action="append", dest="candidates", default=[],
                         help="附加实际 ICE candidate 或公网地址样本；不表示浏览器候选已采集完整")
     parser.add_argument("--timeout", type=positive_timeout, default=DEFAULT_TIMEOUT,
-                        help=f"每次 socket 操作超时秒数，默认 {DEFAULT_TIMEOUT}；不是整次检测时限")
+                        help=f"每次底层连接/读写基础超时秒数，默认 {DEFAULT_TIMEOUT}（关键跨洋端点自动放宽）")
+    parser.add_argument("--retries", type=retry_count, default=DEFAULT_RETRIES,
+                        help=f"冷启动超时或瞬态网络抖动自动重试次数，默认 {DEFAULT_RETRIES}，可设 0～5")
     parser.add_argument("--dns-samples", type=dns_sample_count, default=DNS_DEFAULT_SAMPLES,
                         help=f"IPLeak 随机域名并发采样次数，默认 {DNS_DEFAULT_SAMPLES}，可设 1～20")
     parser.add_argument("--warn-datacenter", action="store_true",
@@ -2072,25 +2222,33 @@ def main() -> int:
         print_table_header()
 
     begin(1, "出口 IP 与属性")
-    exit_info = detect_exit_ip(proxy_url=args.proxy, timeout=args.timeout)
+    exit_info = detect_exit_ip(proxy_url=args.proxy, timeout=args.timeout, retries=args.retries)
     exit_check = evaluate_exit_country(exit_info, warn_datacenter=args.warn_datacenter)
     emit(1, "出口 IP 与属性", exit_check, "地域/纯净度")
 
     begin(2, "Claude 专属链路")
-    claude_route = check_claude_routing(exit_info, proxy_url=args.proxy, timeout=args.timeout)
+    claude_route = check_claude_routing(
+        exit_info, proxy_url=args.proxy, timeout=args.timeout, retries=args.retries
+    )
     emit(2, "Claude 专属链路", claude_route, "分流一致性")
 
     begin(3, "STUN / ICE 防漏")
-    webrtc = check_webrtc_leak(exit_info, args.candidates, timeout=args.timeout)
+    webrtc = check_webrtc_leak(
+        exit_info, args.candidates, timeout=args.timeout, retries=args.retries
+    )
     emit(3, "STUN / ICE 防漏", webrtc, "地域/防漏")
 
     begin(4, "IPv6 路径检查")
-    _, ipv6 = check_ipv6_exposure(exit_info, args.proxy, min(args.timeout, 3.0))
+    _, ipv6 = check_ipv6_exposure(
+        exit_info, args.proxy, min(args.timeout, 3.5), retries=args.retries
+    )
     emit(4, "IPv6 路径检查", ipv6, "地域规则")
 
     begin(5, "DNS 解析器采样")
-    dns = check_dns_reachability(exit_info, args.proxy, args.timeout,
-                                 sample_count=args.dns_samples)
+    dns = check_dns_reachability(
+        exit_info, args.proxy, args.timeout,
+        sample_count=args.dns_samples, retries=args.retries,
+    )
     emit(5, "DNS 解析器采样", dns, "地域/防漏")
 
     statuses = [exit_check.status, claude_route.status, webrtc.status, ipv6.status, dns.status]
