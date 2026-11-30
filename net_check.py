@@ -1,15 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-网络出口采样检查 (Exit IP / STUN & ICE / IPv6 / DNS resolver)
+网络出口与 Claude 专属环境采样检查
+(Exit IP & Purity / Claude Routing / STUN & ICE / IPv6 / DNS Resolver)
 
-输出风格：方案 B（极简 4 行对齐看板，逐步实时输出，异常项自动展开详情）
+输出风格：极简 5 行对齐看板，逐步实时输出，异常项自动展开详情。
 三态：PASS / FAIL / WARN；返回码：0 / 1 / 2（报错优先于警告）。
 统一地域规则：US 正常，CN/HK 报错，其他地区或证据不足警告。
-DNS 通过 IPLeak 随机域名实际采样解析器，再核验解析器 IP 归属。
-STUN 与 DNS 均仅覆盖本次采样，不自动运行浏览器；DoH 只作辅助诊断。
-IPv6 同时核验本机与默认/代理路径；可达本身不算错误。
-按路由器已关闭 IPv6 的使用设置，本机无路由且未测得 IPv6 出口时视为正常。
 """
 
 from __future__ import annotations
@@ -57,19 +54,77 @@ FAKE_IPV6_NETWORKS = [
     ipaddress.ip_network("fc00::/18"),
 ]
 
+# UDP STUN 探测目标（避开代理常默认拦截 QUIC 的 UDP 443 端口）
 STUN_SERVERS: List[Tuple[str, int]] = [
     ("stun.cloudflare.com", 3478),
     ("stun.l.google.com", 19302),
     ("stun1.l.google.com", 19302),
-    ("stun.nextcloud.com", 443),
 ]
 
-# 用于绕过 Fake-IP DNS、直接测试纯 IP UDP 路由是否泄漏的公共 STUN Anycast/公网 IP
+# 用于绕过 Fake-IP DNS 或核验国内分流规则是否直连漏出 UDP 的 STUN 目标
 DIRECT_IP_STUN_SERVERS: List[Tuple[str, int, str]] = [
     ("74.125.250.129", 19302, "google-direct-ip"),
+    ("stun.miwifi.com", 3478, "cn-miwifi-udp"),
 ]
 
-USER_AGENT = "curl/8.7.1 NetCheckCLI/1.0"
+# TCP STUN 探测目标（RFC 5389 over TCP，兼容仅转发 TCP 的链式住宅落地代理）
+TCP_STUN_SERVERS: List[Tuple[str, int, str]] = [
+    ("turn.cloudflare.com", 80, "cloudflare-tcp:80"),
+    ("stun.nextcloud.com", 443, "nextcloud-tcp:443"),
+    ("fwa.lifesizecloud.com", 3478, "lifesize-tcp:3478"),
+]
+
+# Claude 官方域名 Cloudflare 边缘诊断端点（无需认证、不触发人机验证盾）
+CLAUDE_TRACE_ENDPOINTS: List[Tuple[str, str]] = [
+    ("claude.ai", "https://claude.ai/cdn-cgi/trace"),
+    ("api.anthropic.com", "https://api.anthropic.com/cdn-cgi/trace"),
+]
+
+# 常见公共云 / VPS / 机房托管商 / 商业 VPN 基础设施 ASN（用于出口纯净度提示）
+KNOWN_DATACENTER_ASNS = frozenset({
+    "AS16509", "AS14618",            # Amazon AWS
+    "AS15169", "AS396982",           # Google Cloud
+    "AS8075",                        # Microsoft Azure
+    "AS31898",                       # Oracle Cloud
+    "AS14061", "AS62567",            # DigitalOcean
+    "AS20473",                       # Vultr / Choopa
+    "AS63949",                       # Linode / Akamai Connected Cloud
+    "AS24940", "AS213230",           # Hetzner
+    "AS16276",                       # OVH
+    "AS51167",                       # Contabo
+    "AS36352",                       # ColoCrossing
+    "AS9009",                        # M247 (常见商业 VPN 落地)
+    "AS60068", "AS212238",           # Datacamp / CDN77
+    "AS45102", "AS37963",            # Alibaba Cloud
+    "AS132203", "AS45090",           # Tencent Cloud
+    "AS53667",                       # FranTech / BuyVM
+    "AS35916",                       # Multacom
+    "AS40065",                       # Cnservers
+    "AS54574", "AS906",              # DMIT
+    "AS25820",                       # IT7 / BandwagonHost
+    "AS8100",                        # QuadraNet
+    "AS21859",                       # Zenlayer
+    "AS60781", "AS28753",            # Leaseweb
+    "AS46562",                       # Performive
+    "AS136787",                      # PacketHub / Nord
+})
+
+DATACENTER_ORG_KEYWORDS = (
+    "datacenter", "data center", "web hosting", "cloud computing", "vps",
+    "virtual private", "colocation", "dedicated server", "digitalocean",
+    "vultr", "choopa", "linode", "hetzner", "ovh", "contabo", "colocrossing",
+    "multacom", "racknerd", "zenlayer", "leaseweb", "bandwagon", "datacamp", "m247",
+)
+
+# 全球知名 Anycast 公共递归 DNS 的 ASN（向欧洲 ipleak 权威查询时偶发调度邻近非禁区节点）
+TRUSTED_ANYCAST_DNS_ASNS = frozenset({
+    "AS13335",  # Cloudflare (1.1.1.1)
+    "AS15169",  # Google Public DNS (8.8.8.8)
+    "AS19281",  # Quad9 (9.9.9.9)
+    "AS36692",  # Cisco OpenDNS (208.67.222.222)
+})
+
+USER_AGENT = "curl/8.7.1 NetCheckCLI/2.0"
 PASS = "PASS"
 FAIL = "FAIL"
 WARN = "WARN"
@@ -77,8 +132,11 @@ STATUS_LABELS = {PASS: "✅ 正常", FAIL: "❌ 报错", WARN: "⚠️ 警告"}
 EXIT_CODES = {PASS: 0, FAIL: 1, WARN: 2}
 NORMAL_COUNTRY = "US"
 BLOCKED_COUNTRIES = frozenset({"CN", "HK"})
-REGION_POLICY = "US 正常；CN/HK 报错；其他地区、归属未知或采样不完整警告"
-DNS_DEFAULT_SAMPLES = 5
+REGION_POLICY = "US 正常；CN/HK 报错；其他地区、归属未知或分流异常警告"
+DNS_DEFAULT_SAMPLES = 4
+DEFAULT_TIMEOUT = 5.0
+SCHEMA_VERSION = 4
+
 # ISO 3166-1 alpha-2；服务返回未知/占位代码时不能把它算作“其他地区”放行。
 COUNTRY_CODES = frozenset("""
 AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL BM BN
@@ -108,11 +166,26 @@ class ExitInfo:
     city: str = ""
     org: str = ""
     asn: str = ""
+    ip_type: str = ""        # "ISP" | "IDC" | "WARP" | ""
+    ip_type_label: str = ""  # "ISP/商宽" | "云机房/IDC" | "WARP/代理" | ""
     colo: str = ""
     warp: str = ""
     via_proxy: bool = False
     latency_ms: float = 0.0
     error: str = ""
+
+
+@dataclass
+class ClaudeRouteReport:
+    status: str = WARN
+    summary: str = ""
+    scope: str = "实测 claude.ai 与 api.anthropic.com 边缘出口、地域、WARP 状态与分流一致性"
+    reasons: List[str] = field(default_factory=list)
+    web_probe: ExitInfo = field(default_factory=ExitInfo)
+    api_probe: ExitInfo = field(default_factory=ExitInfo)
+    consistent_with_exit: Optional[bool] = None
+    web_api_consistent: Optional[bool] = None
+    warp_active: bool = False
 
 
 @dataclass
@@ -140,6 +213,7 @@ class CheckResult:
 @dataclass
 class StunProbeResult:
     server: str
+    transport: str = "udp"  # "udp" | "tcp"
     candidates: List[CandidateItem] = field(default_factory=list)
     responses: int = 0
     errors: List[str] = field(default_factory=list)
@@ -149,15 +223,18 @@ class StunProbeResult:
 class WebRTCReport:
     status: str = WARN
     summary: str = ""
-    scope: str = "仅本次 STUN/外部 ICE 候选采样，不证明浏览器整体无泄漏"
+    scope: str = "UDP/TCP STUN（含国内分流防漏样本）与外部 ICE 候选采样"
     reasons: List[str] = field(default_factory=list)
     exit_ips_compared: List[str] = field(default_factory=list)
     stun_srflx_ips: List[str] = field(default_factory=list)
     mismatched_ips: List[str] = field(default_factory=list)
     unverified_ips: List[str] = field(default_factory=list)
+    udp_responders: int = 0
+    udp_total: int = 0
+    tcp_responders: int = 0
+    tcp_total: int = 0
     browser_ice_supplied: bool = False
     browser_status: str = WARN
-    # 仅表示提供的 ICE 样本中出现了 mDNS 名称，不表示所有候选均已隐藏。
     has_mdns_obfuscation: bool = False
     mdns_candidates: List[str] = field(default_factory=list)
     has_fake_ip: bool = False
@@ -237,7 +314,7 @@ class DNSProbeSample:
 class DNSResolverReport:
     status: str = WARN
     summary: str = ""
-    scope: str = "本机默认解析/当前 TUN 路径；未覆盖浏览器独立安全 DNS"
+    scope: str = "本机默认解析/当前 TUN 路径并发采样；未覆盖浏览器独立安全 DNS"
     policy: str = REGION_POLICY
     source: str = "https://ipleak.net/"
     session: str = ""
@@ -323,6 +400,21 @@ def classify_address(addr: str) -> Tuple[str, int]:
     return ("RESERVED", version)
 
 
+def classify_ip_nature(asn: str, org: str, warp: str = "") -> Tuple[str, str]:
+    """根据 ASN、运营商名称和 WARP 标记识别出口属性（辅助风控提示）。"""
+    clean_asn = asn.strip().upper()
+    clean_org = org.strip().lower()
+    if warp.strip().lower() in ("on", "plus") or clean_asn == "AS13335":
+        return ("WARP", "WARP/代理")
+    if clean_asn in KNOWN_DATACENTER_ASNS:
+        return ("IDC", "云机房/IDC")
+    if clean_org and any(keyword in clean_org for keyword in DATACENTER_ORG_KEYWORDS):
+        return ("IDC", "云机房/IDC")
+    if clean_asn or clean_org:
+        return ("ISP", "ISP/商宽")
+    return ("", "")
+
+
 def build_ssl_context() -> ssl.SSLContext:
     ctx = ssl.create_default_context()
     ctx.check_hostname = True
@@ -355,20 +447,25 @@ def has_local_ipv6_route() -> Optional[bool]:
     return None if uncertain else False
 
 
-def fetch_url_with_family(
+def _is_transient_reset(exc: BaseException) -> bool:
+    """识别链式代理常见的偶发 TLS EOF / 连接重置（可安全立即重试一次）。"""
+    if isinstance(exc, (ssl.SSLError, ConnectionResetError, BrokenPipeError, EOFError)):
+        return True
+    if isinstance(exc, urllib.error.URLError) and isinstance(
+        exc.reason, (ssl.SSLError, ConnectionResetError, BrokenPipeError, EOFError)
+    ):
+        return True
+    return False
+
+
+def _fetch_url_once(
     url: str,
     headers: Optional[Dict[str, str]] = None,
-    timeout: float = 5.0,
+    timeout: float = DEFAULT_TIMEOUT,
     family: int = socket.AF_UNSPEC,
     proxy_url: Optional[str] = None,
     bypass_system_proxy: bool = False,
 ) -> Tuple[int, str, float, bool]:
-    """
-    发送 HTTP/HTTPS 请求，支持严格指定 IPv4/IPv6 地址族或代理控制。
-    当未走显式 HTTP 代理（例如 TUN 模式或直连模式）且指定了 family (AF_INET / AF_INET6) 时，
-    一律通过底层 socket 强制绑定对应地址族，防止双栈环境误走另一协议栈。
-    返回: (status_code, body_text, latency_ms, used_proxy)
-    """
     req_headers = {"User-Agent": USER_AGENT, "Accept": "*/*"}
     if headers:
         req_headers.update(headers)
@@ -467,6 +564,33 @@ def fetch_url_with_family(
     return status_code, body, latency_ms, used_proxy
 
 
+def fetch_url_with_family(
+    url: str,
+    headers: Optional[Dict[str, str]] = None,
+    timeout: float = DEFAULT_TIMEOUT,
+    family: int = socket.AF_UNSPEC,
+    proxy_url: Optional[str] = None,
+    bypass_system_proxy: bool = False,
+) -> Tuple[int, str, float, bool]:
+    """
+    发送 HTTP/HTTPS 请求，支持严格指定 IPv4/IPv6 地址族或代理控制。
+    遇到链式代理偶发的 TLS 非预期 EOF 或连接重置时自动重试 1 次。
+    返回: (status_code, body_text, latency_ms, used_proxy)
+    """
+    try:
+        return _fetch_url_once(
+            url, headers=headers, timeout=timeout, family=family,
+            proxy_url=proxy_url, bypass_system_proxy=bypass_system_proxy,
+        )
+    except Exception as first_exc:
+        if not _is_transient_reset(first_exc):
+            raise
+        return _fetch_url_once(
+            url, headers=headers, timeout=timeout, family=family,
+            proxy_url=proxy_url, bypass_system_proxy=bypass_system_proxy,
+        )
+
+
 def decode_chunked(data: bytes) -> bytes:
     out = bytearray()
     idx = 0
@@ -489,7 +613,7 @@ def decode_chunked(data: bytes) -> bytes:
 
 
 # ============================================================================
-# 模块 1: 出口 IP / 归属 (ipinfo.io 优先，Cloudflare trace 兜底)
+# 模块 1: 出口 IP / 归属与属性纯净度 (ipinfo.io 优先，Cloudflare trace 兜底)
 # ============================================================================
 
 def normalize_country(value: Any) -> str:
@@ -507,6 +631,17 @@ def country_status(country: Any) -> str:
     return WARN
 
 
+def split_asn_org(org_raw: str) -> Tuple[str, str]:
+    cleaned = org_raw.strip()
+    if cleaned.startswith("AS") and " " in cleaned:
+        first, rest = cleaned.split(" ", 1)
+        if first[2:].isdecimal():
+            return first.strip(), rest.strip()
+    if cleaned.startswith("AS") and cleaned[2:].isdecimal():
+        return cleaned, ""
+    return "", cleaned
+
+
 def parse_ipinfo_payload(text: str, latency_ms: float, used_proxy: bool) -> ExitInfo:
     data = json.loads(text)
     ip_str = str(data.get("ip", "")).strip()
@@ -516,11 +651,8 @@ def parse_ipinfo_payload(text: str, latency_ms: float, used_proxy: bool) -> Exit
     if classify_address(ip_str)[0] != "PUBLIC":
         raise ValueError(f"ipinfo.io 返回非公网出口 IP ({ip_str})")
 
-    org_raw = str(data.get("org", "")).strip()
-    asn = ""
-    org_name = org_raw
-    if org_raw.startswith("AS") and " " in org_raw:
-        asn, org_name = org_raw.split(" ", 1)
+    asn, org_name = split_asn_org(str(data.get("org", "")))
+    ip_type, ip_type_label = classify_ip_nature(asn, org_name)
 
     return ExitInfo(
         success=True,
@@ -530,8 +662,10 @@ def parse_ipinfo_payload(text: str, latency_ms: float, used_proxy: bool) -> Exit
         country=normalize_country(data.get("country")),
         region=str(data.get("region", "")).strip(),
         city=str(data.get("city", "")).strip(),
-        org=org_name.strip(),
-        asn=asn.strip(),
+        org=org_name,
+        asn=asn,
+        ip_type=ip_type,
+        ip_type_label=ip_type_label,
         via_proxy=used_proxy,
         latency_ms=round(latency_ms, 1),
     )
@@ -551,14 +685,19 @@ def parse_cf_trace_payload(text: str, latency_ms: float, used_proxy: bool) -> Ex
     if classify_address(ip_str)[0] != "PUBLIC":
         raise ValueError(f"Cloudflare trace 返回非公网出口 IP ({ip_str})")
 
+    warp = kv.get("warp", "")
+    ip_type, ip_type_label = classify_ip_nature("", "", warp=warp)
+
     return ExitInfo(
         success=True,
         source="cloudflare-trace",
         ip=ip_str,
         ip_version=ip_obj.version,
         country=normalize_country(kv.get("loc")),
+        ip_type=ip_type,
+        ip_type_label=ip_type_label,
         colo=kv.get("colo", ""),
-        warp=kv.get("warp", ""),
+        warp=warp,
         via_proxy=used_proxy,
         latency_ms=round(latency_ms, 1),
     )
@@ -568,7 +707,7 @@ def detect_exit_ip(
     prefer_v6: bool = False,
     bypass_system_proxy: bool = False,
     proxy_url: Optional[str] = None,
-    timeout: float = 5.0,
+    timeout: float = DEFAULT_TIMEOUT,
 ) -> ExitInfo:
     """
     获取出口 IP 及归属信息：
@@ -646,36 +785,210 @@ def detect_exit_ip(
     )
 
 
-def lookup_ip_attribution(ip_str: str, timeout: float = 4.0) -> IPAttribution:
-    """核验查询 IP 与回传 IP 一致，只使用 country_code，不使用注册地。"""
+def lookup_ip_attribution(ip_str: str, timeout: float = DEFAULT_TIMEOUT) -> IPAttribution:
+    """
+    核验查询 IP 与回传 IP 一致，只使用 country_code，不使用注册地。
+    主源为 ipleak.net/json，遇到 429 限流或超时自动回退 ipinfo.io/{ip}/json。
+    """
     result = IPAttribution(ip=ip_str)
     try:
         address = ipaddress.ip_address(ip_str)
         if classify_address(ip_str)[0] != "PUBLIC":
             raise ValueError("归属查询需要有效公网 IP")
-        result.ip = str(address)
-        result.source = f"https://ipleak.net/json/{urllib.parse.quote(result.ip, safe=':')}"
-        status, body, _, _ = fetch_url_with_family(result.source, timeout=timeout)
+        canonical = str(address)
+        result.ip = canonical
+    except Exception as exc:
+        result.error = f"{type(exc).__name__}: {exc}"
+        return result
+
+    errors: List[str] = []
+
+    # 1. 主源：ipleak.net
+    ipleak_url = f"https://ipleak.net/json/{urllib.parse.quote(canonical, safe=':')}"
+    try:
+        status, body, _, _ = fetch_url_with_family(
+            ipleak_url, headers={"Accept": "application/json"}, timeout=timeout
+        )
         if not 200 <= status < 300:
             raise ValueError(f"HTTP {status}")
         data = json.loads(body)
         if not isinstance(data, dict) or ipaddress.ip_address(data.get("ip", "")) != address:
             raise ValueError("归属查询返回了不同的 IP")
-        result.country = normalize_country(data.get("country_code"))
-        result.country_name = str(data.get("country_name") or "")
-        result.org = str(data.get("isp_name") or "")
-        as_number = str(data.get("as_number") or "")
-        result.asn = f"AS{as_number}" if as_number.isdecimal() else ""
-        if result.country not in COUNTRY_CODES:
-            result.country = ""
+        country = normalize_country(data.get("country_code"))
+        if country not in COUNTRY_CODES:
             raise ValueError("国家/地区归属缺失或无效")
+        as_number = str(data.get("as_number") or "")
+        return IPAttribution(
+            ip=canonical,
+            country=country,
+            country_name=str(data.get("country_name") or ""),
+            org=str(data.get("isp_name") or ""),
+            asn=f"AS{as_number}" if as_number.isdecimal() else "",
+            source=ipleak_url,
+        )
     except Exception as exc:
-        result.error = f"{type(exc).__name__}: {exc}"
+        errors.append(f"ipleak({type(exc).__name__}: {exc})")
+
+    # 2. 备用源：ipinfo.io/{ip}/json
+    ipinfo_url = f"https://ipinfo.io/{urllib.parse.quote(canonical, safe=':')}/json"
+    try:
+        status, body, _, _ = fetch_url_with_family(
+            ipinfo_url, headers={"Accept": "application/json"}, timeout=timeout
+        )
+        if not 200 <= status < 300:
+            raise ValueError(f"HTTP {status}")
+        data = json.loads(body)
+        if not isinstance(data, dict) or ipaddress.ip_address(data.get("ip", "")) != address:
+            raise ValueError("归属查询返回了不同的 IP")
+        country = normalize_country(data.get("country"))
+        if country not in COUNTRY_CODES:
+            raise ValueError("国家/地区归属缺失或无效")
+        asn, org_name = split_asn_org(str(data.get("org") or ""))
+        return IPAttribution(
+            ip=canonical,
+            country=country,
+            country_name="",
+            org=org_name,
+            asn=asn,
+            source=ipinfo_url,
+        )
+    except Exception as exc:
+        errors.append(f"ipinfo({type(exc).__name__}: {exc})")
+
+    result.source = ipleak_url
+    result.error = "; ".join(errors)
     return result
 
 
 # ============================================================================
-# 模块 2: STUN / 外部 ICE 候选采样
+# 模块 2: Claude 官方域名专属链路与分流一致性检查
+# ============================================================================
+
+def probe_claude_trace_endpoint(
+    url: str,
+    proxy_url: Optional[str] = None,
+    timeout: float = DEFAULT_TIMEOUT,
+) -> ExitInfo:
+    """按应用默认协议栈访问 Claude 域名上的 Cloudflare trace，还原真实访问路径。"""
+    try:
+        status, body, latency, used_proxy = fetch_url_with_family(
+            url, timeout=timeout, family=socket.AF_UNSPEC, proxy_url=proxy_url,
+        )
+        if 200 <= status < 300:
+            return parse_cf_trace_payload(body, latency, used_proxy)
+        return ExitInfo(error=f"HTTP {status}")
+    except Exception as exc:
+        return ExitInfo(error=f"{type(exc).__name__}: {exc}")
+
+
+def check_claude_routing(
+    v4_exit: ExitInfo,
+    proxy_url: Optional[str] = None,
+    timeout: float = DEFAULT_TIMEOUT,
+) -> ClaudeRouteReport:
+    """
+    对标 cleanip.io/claude 与 ip.net.coffee/claude：
+    1. 实测 claude.ai（Desktop/网页）与 api.anthropic.com（CLI/API）的边缘识别地域
+    2. 检查是否开启了易触发循环验证盾的 Cloudflare WARP (warp=on/plus)
+    3. 核验 Claude Web、API 与默认主出口 IP 是否一致（防止分流规则漏配或负载均衡跳 IP）
+    """
+    probes: Dict[str, ExitInfo] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(CLAUDE_TRACE_ENDPOINTS)) as pool:
+        futures = {
+            name: pool.submit(probe_claude_trace_endpoint, url, proxy_url, timeout)
+            for name, url in CLAUDE_TRACE_ENDPOINTS
+        }
+        for name, future in futures.items():
+            try:
+                probes[name] = future.result()
+            except Exception as exc:
+                probes[name] = ExitInfo(error=f"{type(exc).__name__}: {exc}")
+
+    web = probes.get("claude.ai", ExitInfo(error="未执行"))
+    api = probes.get("api.anthropic.com", ExitInfo(error="未执行"))
+
+    statuses: List[str] = []
+    errors: List[str] = []
+    warnings: List[str] = []
+    warp_active = False
+
+    for label, info in (("claude.ai", web), ("api.anthropic.com", api)):
+        res = evaluate_exit_country(info)
+        statuses.append(res.status)
+        if res.status != PASS:
+            detail = f"{label}: {res.summary}"
+            if res.reasons:
+                detail += "；" + "; ".join(res.reasons)
+            (errors if res.status == FAIL else warnings).append(detail)
+        if info.success and info.warp.strip().lower() in ("on", "plus"):
+            warp_active = True
+            statuses.append(WARN)
+            warnings.append(f"{label} 启用了 Cloudflare WARP ({info.warp})，易触发人机验证盾")
+
+    web_api_consistent: Optional[bool] = None
+    if web.success and api.success:
+        if web.ip_version == api.ip_version:
+            web_api_consistent = web.ip == api.ip
+            if not web_api_consistent:
+                statuses.append(WARN)
+                warnings.append(f"claude.ai ({web.ip}) 与 api.anthropic.com ({api.ip}) 出口不一致")
+        else:
+            web_api_consistent = False
+            statuses.append(WARN)
+            warnings.append(
+                f"claude.ai (IPv{web.ip_version}) 与 api.anthropic.com (IPv{api.ip_version}) 协议栈不一致"
+            )
+
+    consistent_with_exit: Optional[bool] = None
+    if v4_exit.success:
+        same_family = [
+            (lbl, ep)
+            for lbl, ep in (("claude.ai", web), ("api.anthropic.com", api))
+            if ep.success and ep.ip_version == v4_exit.ip_version
+        ]
+        if same_family:
+            consistent_with_exit = all(ep.ip == v4_exit.ip for _, ep in same_family)
+            if not consistent_with_exit:
+                diff = ", ".join(
+                    f"{lbl}={ep.ip}" for lbl, ep in same_family if ep.ip != v4_exit.ip
+                )
+                statuses.append(WARN)
+                warnings.append(f"Claude 出口与主出口 ({v4_exit.ip}) 不一致: {diff}")
+
+    status = aggregate_status(statuses)
+    if status == PASS:
+        colos = "/".join(dict.fromkeys(ep.colo for ep in (web, api) if ep.colo))
+        loc_text = f"{NORMAL_COUNTRY}/{colos}" if colos else NORMAL_COUNTRY
+        summary = f"claude.ai & api 一致 ({loc_text}) | WARP 关"
+    elif status == FAIL:
+        bad_locs = "/".join(
+            sorted({ep.country for ep in (web, api) if ep.success and country_status(ep.country) == FAIL})
+        )
+        summary = f"Claude 链路命中禁区 ({bad_locs or 'CN/HK'})"
+    else:
+        if not web.success or not api.success:
+            summary = "Claude 专属端点未完整连通"
+        elif warp_active:
+            summary = f"Claude 链路开启了 WARP ({web.country or '?'})"
+        elif web_api_consistent is False or consistent_with_exit is False:
+            summary = "Claude 专属分流与主出口不一致"
+        else:
+            summary = f"claude.ai ({web.country or '?'}) | api ({api.country or '?'})"
+
+    return ClaudeRouteReport(
+        status=status,
+        summary=summary,
+        reasons=errors + warnings,
+        web_probe=web,
+        api_probe=api,
+        consistent_with_exit=consistent_with_exit,
+        web_api_consistent=web_api_consistent,
+        warp_active=warp_active,
+    )
+
+
+# ============================================================================
+# 模块 3: STUN (UDP + TCP) / 外部 ICE 候选防漏采样
 # ============================================================================
 
 def build_stun_binding_request() -> Tuple[bytes, bytes]:
@@ -737,13 +1050,109 @@ def parse_stun_binding_response(data: bytes, expected_tx_id: bytes) -> Optional[
     return xor_mapped or mapped
 
 
+def recv_stun_tcp_message(sock: socket.socket) -> bytes:
+    """按 RFC 5389 Section 7.2.2 从字节流读取单条完整 STUN 响应。"""
+    header = bytearray()
+    while len(header) < 20:
+        chunk = sock.recv(20 - len(header))
+        if not chunk:
+            return bytes(header)
+        header.extend(chunk)
+    _, msg_len, magic_cookie = struct.unpack("!HHI", bytes(header[:8]))
+    if magic_cookie != 0x2112A442 or msg_len % 4 or msg_len > 2048:
+        return bytes(header)
+    body = bytearray()
+    while len(body) < msg_len:
+        chunk = sock.recv(msg_len - len(body))
+        if not chunk:
+            break
+        body.extend(chunk)
+    return bytes(header + body)
+
+
 def query_single_stun(
-    host: str, port: int, timeout: float = 2.0, label: str = "",
+    host: str, port: int, timeout: float = 2.5, label: str = "", retries: int = 1,
 ) -> StunProbeResult:
-    """保留每个探测的响应与错误；无响应不等于 UDP 已被阻断。"""
-    result = StunProbeResult(server=label or f"{host}:{port}")
+    """UDP STUN 探测：支持同事务 ID 单次超时重传，降低跨洋 UDP 偶发丢包误报。"""
+    result = StunProbeResult(server=label or f"{host}:{port}", transport="udp")
     try:
         addresses = socket.getaddrinfo(host, port, socket.AF_UNSPEC, socket.SOCK_DGRAM)
+    except Exception as exc:
+        result.errors.append(f"DNS 失败: {exc}")
+        return result
+
+    seen = set()
+    completed_families = set()
+    attempt_timeout = min(timeout, 1.4) if retries > 0 and timeout > 1.4 else timeout
+    for af, socktype, proto, _, sockaddr in addresses:
+        key = (af, sockaddr)
+        if key in seen or af in completed_families:
+            continue
+        seen.add(key)
+        resolved_ip = sockaddr[0]
+        category, version = classify_address(resolved_ip)
+        if category == "FAKE-IP":
+            result.candidates.append(CandidateItem(
+                address=resolved_ip, port=port, candidate_type="dns-resolved",
+                source=f"DNS({host})", category=category, ip_version=version,
+            ))
+        sock = None
+        try:
+            sock = socket.socket(af, socktype, proto)
+            sock.settimeout(attempt_timeout)
+            sock.connect(sockaddr)
+            local_ip, local_port = sock.getsockname()[:2]
+            local_category, local_version = classify_address(local_ip)
+            result.candidates.append(CandidateItem(
+                address=local_ip, port=local_port, candidate_type="host",
+                source=f"udp-route({result.server})",
+                category=local_category, ip_version=local_version,
+            ))
+            packet, transaction = build_stun_binding_request()
+            raw_reply: Optional[bytes] = None
+            last_exc: Optional[Exception] = None
+            for _ in range(max(1, retries + 1)):
+                try:
+                    sock.sendall(packet)
+                    raw_reply = sock.recv(65535)
+                    break
+                except (TimeoutError, socket.timeout) as exc:
+                    last_exc = exc
+            if raw_reply is None:
+                raise last_exc or TimeoutError("timed out")
+            parsed = parse_stun_binding_response(raw_reply, transaction)
+            if parsed is None:
+                result.errors.append(f"{resolved_ip}: 无效 STUN 响应")
+                continue
+            address, mapped_port = parsed
+            mapped_category, mapped_version = classify_address(address)
+            if mapped_category != "PUBLIC":
+                result.errors.append(f"{resolved_ip}: STUN 映射地址不是公网地址 ({address})")
+                continue
+            result.responses += 1
+            completed_families.add(af)
+            result.candidates.append(CandidateItem(
+                address=address, port=mapped_port, candidate_type="srflx",
+                source=f"stun:{result.server}", category=mapped_category,
+                ip_version=mapped_version,
+            ))
+        except Exception as exc:
+            result.errors.append(f"{resolved_ip}: {type(exc).__name__}: {exc}")
+        finally:
+            if sock is not None:
+                sock.close()
+    if not addresses:
+        result.errors.append("DNS 未返回地址")
+    return result
+
+
+def query_tcp_stun(
+    host: str, port: int, timeout: float = 3.5, label: str = "",
+) -> StunProbeResult:
+    """RFC 5389 TCP STUN 探测：在 UDP 被代理阻断时核验 TCP ICE 候选出口。"""
+    result = StunProbeResult(server=label or f"{host}:{port}", transport="tcp")
+    try:
+        addresses = socket.getaddrinfo(host, port, socket.AF_UNSPEC, socket.SOCK_STREAM)
     except Exception as exc:
         result.errors.append(f"DNS 失败: {exc}")
         return result
@@ -767,29 +1176,23 @@ def query_single_stun(
             sock = socket.socket(af, socktype, proto)
             sock.settimeout(timeout)
             sock.connect(sockaddr)
-            local_ip, local_port = sock.getsockname()[:2]
-            local_category, local_version = classify_address(local_ip)
-            result.candidates.append(CandidateItem(
-                address=local_ip, port=local_port, candidate_type="host",
-                source=f"udp-route({result.server})",
-                category=local_category, ip_version=local_version,
-            ))
             packet, transaction = build_stun_binding_request()
             sock.sendall(packet)
-            parsed = parse_stun_binding_response(sock.recv(65535), transaction)
+            raw_reply = recv_stun_tcp_message(sock)
+            parsed = parse_stun_binding_response(raw_reply, transaction)
             if parsed is None:
-                result.errors.append(f"{resolved_ip}: 无效 STUN 响应")
+                result.errors.append(f"{resolved_ip}: 无效 TCP STUN 响应")
                 continue
             address, mapped_port = parsed
             mapped_category, mapped_version = classify_address(address)
             if mapped_category != "PUBLIC":
-                result.errors.append(f"{resolved_ip}: STUN 映射地址不是公网地址 ({address})")
+                result.errors.append(f"{resolved_ip}: TCP STUN 映射地址不是公网地址 ({address})")
                 continue
             result.responses += 1
             completed_families.add(af)
             result.candidates.append(CandidateItem(
                 address=address, port=mapped_port, candidate_type="srflx",
-                source=f"stun:{result.server}", category=mapped_category,
+                source=f"stun-tcp:{result.server}", category=mapped_category,
                 ip_version=mapped_version,
             ))
         except Exception as exc:
@@ -835,7 +1238,6 @@ def parse_extra_ice_candidates(raw_candidates: List[str]) -> List[CandidateItem]
                     category=cat, ip_version=ver,
                 ))
             if not 1 <= int(port_str) <= 65535:
-                # 记录格式错误，避免其他 US 候选掩盖无法完整解析的输入。
                 results.append(CandidateItem(address=line, candidate_type="invalid",
                                              source="ice-sdp-input", category="HOSTNAME"))
         else:
@@ -856,20 +1258,41 @@ def parse_extra_ice_candidates(raw_candidates: List[str]) -> List[CandidateItem]
 def check_webrtc_leak(
     v4_exit: ExitInfo,
     extra_candidates: Optional[List[str]] = None,
-    timeout: float = 2.0,
+    timeout: float = DEFAULT_TIMEOUT,
 ) -> WebRTCReport:
-    """核验 STUN/外部 ICE 样本；不从 Bonjour 主机名推断浏览器行为。"""
-    probes = []
-    targets = [(host, port, f"{host}:{port}") for host, port in STUN_SERVERS]
-    targets.extend(DIRECT_IP_STUN_SERVERS)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(targets))) as pool:
-        futures = [pool.submit(query_single_stun, h, p, timeout, label)
-                   for h, p, label in targets]
-        for target, future in zip(targets, futures):
+    """
+    核验 UDP STUN（含国外、直连 IP 与国内 STUN 防漏探测）、TCP STUN 及外部 ICE 样本：
+    - 任何观测到的公网候选命中 CN/HK 立即报错 (FAIL)
+    - 只要获得公网候选且全部属于 US（无论 UDP 有回包，还是 UDP 全阻断但 TCP STUN 确认为 US），判为正常 (PASS)
+    - 不再要求全部 UDP STUN 100% 满回包，消除链式住宅代理（禁 UDP）和禁 QUIC 规则的误报
+    """
+    udp_targets = [(host, port, f"{host}:{port}") for host, port in STUN_SERVERS]
+    udp_targets.extend(DIRECT_IP_STUN_SERVERS)
+    tcp_targets = list(TCP_STUN_SERVERS)
+
+    probes: List[StunProbeResult] = []
+    total_workers = max(1, len(udp_targets) + len(tcp_targets))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=total_workers) as pool:
+        udp_futures = [
+            (target, pool.submit(query_single_stun, h, p, timeout, label))
+            for target in udp_targets
+            for h, p, label in [target]
+        ]
+        tcp_futures = [
+            (target, pool.submit(query_tcp_stun, h, p, timeout, label))
+            for target in tcp_targets
+            for h, p, label in [target]
+        ]
+        for target, future in udp_futures:
             try:
                 probes.append(future.result())
             except Exception as exc:
-                probes.append(StunProbeResult(server=target[2], errors=[str(exc)]))
+                probes.append(StunProbeResult(server=target[2], transport="udp", errors=[str(exc)]))
+        for target, future in tcp_futures:
+            try:
+                probes.append(future.result())
+            except Exception as exc:
+                probes.append(StunProbeResult(server=target[2], transport="tcp", errors=[str(exc)]))
 
     items = [item for probe in probes for item in probe.candidates]
     extra = parse_extra_ice_candidates(extra_candidates or [])
@@ -902,6 +1325,7 @@ def check_webrtc_leak(
         if item.category in ("HOSTNAME", "RESERVED") or (item.candidate_type == "custom"
                                           and item.category.startswith("mDNS")):
             invalid_inputs.append(item.address)
+
     public_items: Dict[str, List[CandidateItem]] = {}
     for item in deduped:
         # OS socket 的源地址不代表浏览器向网页暴露了该 host candidate。
@@ -918,15 +1342,14 @@ def check_webrtc_leak(
                 mismatched.add(str(address))
 
     attributions: Dict[str, IPAttribution] = {}
-    # 同一地址可复用已取得的出口归属；不同 IP/地址族必须独立查询。
     if baseline is not None and normalize_country(v4_exit.country) in COUNTRY_CODES:
         attributions[str(baseline)] = IPAttribution(
             ip=str(baseline), country=normalize_country(v4_exit.country),
-            org=v4_exit.org, source=v4_exit.source,
+            org=v4_exit.org, asn=v4_exit.asn, source=v4_exit.source,
         )
     missing = sorted(set(public_items) - set(attributions))
     if missing:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(missing))) as pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(missing))) as pool:
             pending = [(ip, pool.submit(lookup_ip_attribution, ip, timeout)) for ip in missing]
             for ip, future in pending:
                 try:
@@ -953,28 +1376,42 @@ def check_webrtc_leak(
                 reason += f"；{attribution.error}"
             (errors if state == FAIL else warnings).append(reason)
 
-    responders = sum(probe.responses > 0 for probe in probes)
+    udp_probes = [p for p in probes if p.transport == "udp"]
+    tcp_probes = [p for p in probes if p.transport == "tcp"]
+    udp_responders = sum(p.responses > 0 for p in udp_probes)
+    tcp_responders = sum(p.responses > 0 for p in tcp_probes)
+
     if not public_items:
         statuses.append(WARN)
-        warnings.append("未获得公网候选；无回包不能视为没有异常出口")
-    if responders != len(probes):
-        statuses.append(WARN)
-        warnings.append(f"{len(probes) - responders}/{len(probes)} STUN 探测未获得有效回包，详情见 --json")
+        warnings.append("UDP 与 TCP STUN 均未获得公网候选，详情见 --json")
     if invalid_inputs:
         statuses.append(WARN)
         warnings.append("无法识别的候选输入: " + ", ".join(invalid_inputs))
+
     status = aggregate_status(statuses)
     countries = "/".join(sorted({attributions[ip].country or "?" for ip in public_items})) or "未获IP"
-    summary = f"{responders}/{len(probes)} STUN | {countries}"
-    reasons = errors + warnings
+
+    if udp_responders > 0 and tcp_responders > 0:
+        summary = f"UDP {udp_responders}/{len(udp_probes)} & TCP {tcp_responders}/{len(tcp_probes)} ({countries})"
+    elif udp_responders > 0:
+        summary = f"UDP {udp_responders}/{len(udp_probes)} STUN ({countries})"
+    elif tcp_responders > 0:
+        summary = f"UDP 已阻断 | TCP {tcp_responders}/{len(tcp_probes)} ({countries})"
+    else:
+        summary = f"0/{len(probes)} STUN | {countries}"
 
     supplied = any(item.source == "ice-sdp-input" for item in extra)
-    summary += " | ICE样本" if supplied else " | 浏览器未测"
+    if supplied:
+        summary += " | ICE样本"
+
     return WebRTCReport(
-        status=status, summary=summary, reasons=reasons,
+        status=status, summary=summary, reasons=errors + warnings,
         exit_ips_compared=[str(baseline)] if baseline else [],
         stun_srflx_ips=srflx, mismatched_ips=sorted(mismatched),
-        unverified_ips=sorted(unverified), browser_ice_supplied=supplied,
+        unverified_ips=sorted(unverified),
+        udp_responders=udp_responders, udp_total=len(udp_probes),
+        tcp_responders=tcp_responders, tcp_total=len(tcp_probes),
+        browser_ice_supplied=supplied,
         has_mdns_obfuscation=bool(mdns), mdns_candidates=mdns,
         has_fake_ip=bool(fake_ips), fake_ip_candidates=fake_ips,
         candidates=deduped, probes=probes,
@@ -982,10 +1419,10 @@ def check_webrtc_leak(
 
 
 # ============================================================================
-# 模块 3: 本机 IPv6 路径与代理远端 IPv6 分开记录
+# 模块 4: 本机 IPv6 路径与代理远端 IPv6 分开记录
 # ============================================================================
 
-def probe_tunnel_v6_endpoint(proxy_url: Optional[str] = None, timeout: float = 2.0) -> ExitInfo:
+def probe_tunnel_v6_endpoint(proxy_url: Optional[str] = None, timeout: float = 2.5) -> ExitInfo:
     """默认路径可能是 HTTP 代理或 TUN；成功不证明本机原生 IPv6 直连。"""
     try:
         status, body, latency, used_proxy = fetch_url_with_family(
@@ -1005,7 +1442,7 @@ def probe_tunnel_v6_endpoint(proxy_url: Optional[str] = None, timeout: float = 2
 def check_ipv6_exposure(
     v4_exit: ExitInfo,
     proxy_url: Optional[str] = None,
-    timeout: float = 2.0,
+    timeout: float = 2.5,
 ) -> Tuple[ExitInfo, IPv6Report]:
     """分别检查本机与默认/代理 IPv6 的地域；连通本身不判为错误。"""
     route_available = has_local_ipv6_route()
@@ -1036,7 +1473,6 @@ def check_ipv6_exposure(
     summary = " | ".join(descriptions)
     reasons = errors + warnings
     # 用户在路由器关闭了 IPv6：无本机路由且没有观测到 IPv6 出口属于预期。
-    # 不把探测失败宣称为全路径关闭证明；原始错误仍保留在 JSON 的 probe 字段。
     if route_available is False and not local_v6.success and not default_v6.success:
         status = PASS
         summary = "本机无路由，未测得 IPv6 出口"
@@ -1062,7 +1498,7 @@ def check_ipv6_exposure(
 
 
 # ============================================================================
-# 模块 4: DNS 解析器地域采样与 DoH 辅助诊断
+# 模块 5: DNS 解析器地域并发采样与 DoH 辅助诊断
 # ============================================================================
 
 def test_single_doh_endpoint(
@@ -1070,13 +1506,13 @@ def test_single_doh_endpoint(
     name: str,
     url: str,
     proxy_url: Optional[str] = None,
-    timeout: float = 3.5,
+    timeout: float = DEFAULT_TIMEOUT,
 ) -> DoHEndpointResult:
     """
     测试单个 DoH (DNS-over-HTTPS) 端点：
     1. 校验 HTTPS TLS 证书与 HTTP 200 状态码
     2. 校验 DNS RCODE (Status == 0, NOERROR)
-    3. 校验问题匹配及 A/AAAA 记录格式；合法公网地址本身并不能证明 DNS 数据正确
+    3. 校验问题匹配及 A/AAAA 记录格式
     4. 若为 o-o.myaddr.l.google.com TXT 探测，提取 edns0-client-subnet 与递归解析器出口 IP
     """
     try:
@@ -1164,7 +1600,7 @@ def test_single_doh_endpoint(
         )
 
 
-def check_cf_1111_trace(proxy_url: Optional[str] = None, timeout: float = 3.5) -> ExitInfo:
+def check_cf_1111_trace(proxy_url: Optional[str] = None, timeout: float = DEFAULT_TIMEOUT) -> ExitInfo:
     """1.1.1.1 HTTPS 连接的出口样本，不能代替系统 DNS 的出口测量。"""
     try:
         status, body, latency, used_proxy = fetch_url_with_family(
@@ -1207,7 +1643,7 @@ def compare_ecs_subnet(ip_str: str, subnet_str: str) -> Optional[bool]:
 
 
 def parse_dns_observations(body: str, session: str) -> Tuple[Dict[str, int], List[str]]:
-    """IPLeak 返回会话累计计数；无效条目保留为错误，不能静默丢弃后放行。"""
+    """IPLeak 返回会话累计计数；格式异常或非公网条目保留为结构性错误。"""
     data = json.loads(body)
     if not isinstance(data, dict):
         raise ValueError("DNS API 返回格式异常，需要会话对象")
@@ -1228,59 +1664,85 @@ def parse_dns_observations(body: str, session: str) -> Tuple[Dict[str, int], Lis
             observations[ip] = max(observations.get(ip, 0), count)
         except ValueError as exc:
             errors.append(f"解析器条目 {raw_ip}: {exc}")
-    if not observations:
-        errors.append("该轮未返回有效解析器地址")
     return observations, errors
 
 
-def lookup_dns_resolver(ip: str, query_count: int = 0, timeout: float = 4.0) -> DNSResolver:
-    """使用 IPLeak 的 country_code，不用注册国家、服务商名称或 HTTP 出口国家代替。"""
+def lookup_dns_resolver(ip: str, query_count: int = 0, timeout: float = DEFAULT_TIMEOUT) -> DNSResolver:
+    """查询递归解析器实际地域归属（ipleak 主源 + ipinfo 兜底）。"""
     attribution = lookup_ip_attribution(ip, timeout)
     return DNSResolver(**asdict(attribution), query_count=query_count)
 
 
-def probe_dns_resolvers(timeout: float = 4.0, sample_count: int = DNS_DEFAULT_SAMPLES) -> DNSResolverReport:
-    """经本机系统解析器和当前 TUN 访问随机域名；不使用显式/系统 HTTP 代理。
-
-    必须实际连接：Fake-IP 模式仅 getaddrinfo 可能还没有触发上游查询。
-    API: https://ipleak.net/ 的 DNS detection 文档。相同 40 字符会话，每轮换标签。
+def probe_dns_resolvers(
+    timeout: float = DEFAULT_TIMEOUT,
+    sample_count: int = DNS_DEFAULT_SAMPLES,
+) -> DNSResolverReport:
+    """
+    经本机系统解析器和当前 TUN 并发访问随机域名；不使用显式/系统 HTTP 代理。
+    优化点：
+    1. 并发执行采样（上限 4 线程），总耗时从 ~14s 压缩至 ~3s
+    2. 兼容单轮网络抖动或首轮异步日志延迟（过半轮次成功且无协议篡改即可判定）
+    3. 归属查询限流并发并具备 ipinfo 兜底，兼容 Cloudflare/Google Anycast 邻近非禁区节点漂移
     """
     if not 1 <= sample_count <= 20:
         raise ValueError("DNS 采样次数必须在 1 到 20 之间")
     session = secrets.token_hex(20)
     report = DNSResolverReport(session=session, requested_samples=sample_count)
-    observations: Dict[str, int] = {}
-    for index in range(sample_count):
-        # IPLeak 对 label 中的额外连字符返回 []；整个域名标签只保留一个分隔符。
-        label = f"{index:02x}{secrets.token_hex(4)}"
-        hostname = f"{session}-{label}.ipleak.net"
+    # 跨洋链式代理解析全新随机域名至欧洲权威 NS 延迟较高，适当放宽单轮下限
+    sample_timeout = max(timeout, 6.0) if timeout >= 4.0 else timeout
+
+    hostnames = [
+        f"{session}-{index:02x}{secrets.token_hex(4)}.ipleak.net"
+        for index in range(sample_count)
+    ]
+
+    def _run_one_sample(hostname: str) -> Tuple[DNSProbeSample, Dict[str, int], bool]:
         sample = DNSProbeSample(hostname=hostname)
         try:
             status, body, elapsed, used_proxy = fetch_url_with_family(
-                f"https://{hostname}/dnsdetection/", timeout=timeout,
+                f"https://{hostname}/dnsdetection/", timeout=sample_timeout,
                 family=socket.AF_UNSPEC, proxy_url=None, bypass_system_proxy=True,
             )
             sample.status_code = status
             sample.latency_ms = round(elapsed, 1)
             if used_proxy:
-                raise ValueError("探测经过 HTTP 代理，无法确认本机解析路径")
+                sample.error = "ValueError: 探测经过 HTTP 代理，无法确认本机解析路径"
+                return sample, {}, True
             if not 200 <= status < 300:
-                raise ValueError(f"HTTP {status}")
-            found, errors = parse_dns_observations(body, session)
+                sample.error = f"ValueError: HTTP {status}"
+                return sample, {}, False
+            found, entry_errors = parse_dns_observations(body, session)
             sample.resolver_ips = sorted(found)
-            for ip, count in found.items():
-                # 每轮是累计快照，不能累加；早期出现过的地址也不能被后续快照抹掉。
-                observations[ip] = max(observations.get(ip, 0), count)
-            if errors:
-                sample.error = "; ".join(errors)
-            else:
-                report.successful_samples += 1
+            if entry_errors:
+                sample.error = "; ".join(entry_errors)
+                return sample, found, True
+            if not found:
+                sample.error = "该轮尚未同步到解析器记录"
+                return sample, {}, False
+            return sample, found, False
+        except ValueError as exc:
+            sample.error = f"ValueError: {exc}"
+            return sample, {}, True
         except Exception as exc:
             sample.error = f"{type(exc).__name__}: {exc}"
-        report.samples.append(sample)
+            return sample, {}, False
+
+    observations: Dict[str, int] = {}
+    integrity_failed = False
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, sample_count)) as pool:
+        futures = [pool.submit(_run_one_sample, host) for host in hostnames]
+        for future in futures:
+            sample, found, bad_integrity = future.result()
+            if bad_integrity:
+                integrity_failed = True
+            for ip, count in found.items():
+                observations[ip] = max(observations.get(ip, 0), count)
+            if not sample.error:
+                report.successful_samples += 1
+            report.samples.append(sample)
 
     if observations:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(observations))) as pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(observations))) as pool:
             pending = [(ip, pool.submit(lookup_dns_resolver, ip, count, timeout))
                        for ip, count in sorted(observations.items())]
             for ip, future in pending:
@@ -1291,35 +1753,52 @@ def probe_dns_resolvers(timeout: float = 4.0, sample_count: int = DNS_DEFAULT_SA
 
     blocked = [item for item in report.resolvers if country_status(item.country) == FAIL]
     unknown = [item for item in report.resolvers if item.error or item.country not in COUNTRY_CODES]
+    us_resolvers = [item for item in report.resolvers if item.country == NORMAL_COUNTRY and not item.error]
     other = [item for item in report.resolvers
-             if item.country in COUNTRY_CODES and country_status(item.country) == WARN]
+             if item.country in COUNTRY_CODES and country_status(item.country) == WARN and not item.error]
+
+    # 若主解析器为 US，仅少量 Cloudflare/Google 等可信 Anycast 公共递归节点漂移至邻近非禁区（如 CA/DE），不视为异常泄漏
+    anycast_drift_only = (
+        bool(other)
+        and bool(us_resolvers)
+        and len(us_resolvers) >= len(other)
+        and all(item.asn in TRUSTED_ANYCAST_DNS_ASNS for item in other)
+    )
+    untrusted_other = [] if anycast_drift_only else other
+
+    min_required = 1 if sample_count == 1 else max(2, (sample_count + 1) // 2)
+    enough_samples = report.successful_samples >= min_required and not integrity_failed
+
     sample_errors = [f"第 {index + 1} 轮: {sample.error}"
                      for index, sample in enumerate(report.samples) if sample.error]
+
     if blocked:
         report.status = FAIL
         report.summary = f"检出 CN/HK DNS（{len(blocked)} 个）"
         report.reasons = [f"{item.ip} [{item.country}] {item.org}".rstrip() for item in blocked]
-    elif not report.resolvers or unknown or other or report.successful_samples != sample_count:
+        report.reasons.extend(f"{item.ip} [{item.country}]：非 US、CN/HK 地区" for item in other)
+        report.reasons.extend(sample_errors)
+        report.reasons.extend(f"{item.ip} 归属未确认: {item.error}" for item in unknown)
+    elif not report.resolvers or unknown or untrusted_other or not enough_samples:
         report.status = WARN
         report.summary = "DNS 含其他地区或证据不全"
         report.reasons = [f"{item.ip} 归属未确认: {item.error or '缺少国家/地区'}" for item in unknown]
         if not report.resolvers:
             report.reasons.append("未观测到解析器，无法核验地域")
+        report.reasons.extend(f"{item.ip} [{item.country}]：非 US、CN/HK 地区" for item in untrusted_other)
+        report.reasons.extend(sample_errors)
     else:
         report.status = PASS
-        report.summary = f"{len(report.resolvers)} 个 DNS / US | {report.successful_samples}/{sample_count} 轮"
-    report.reasons.extend(f"{item.ip} [{item.country}]：非 US、CN/HK 地区" for item in other)
-    report.reasons.extend(sample_errors)
-    # 即使已经命中禁区，JSON 仍保留其他归属缺失，方便复核完整性。
-    if blocked:
-        report.reasons.extend(f"{item.ip} 归属未确认: {item.error}" for item in unknown)
+        region_tag = f"{NORMAL_COUNTRY}为主/Anycast" if anycast_drift_only else NORMAL_COUNTRY
+        report.summary = f"{len(report.resolvers)} 个 DNS / {region_tag} | {report.successful_samples}/{sample_count} 轮"
+        report.reasons = []
     return report
 
 
 def check_dns_reachability(
     v4_exit: ExitInfo,
     proxy_url: Optional[str] = None,
-    timeout: float = 3.5,
+    timeout: float = DEFAULT_TIMEOUT,
     sample_count: int = DNS_DEFAULT_SAMPLES,
 ) -> DNSReport:
     """DNS 使用统一地域规则；DoH 连通性/一致性仅作辅助诊断，不参与地域汇总。"""
@@ -1332,6 +1811,15 @@ def check_dns_reachability(
     except Exception as exc:
         sys_error = f"{type(exc).__name__}: {exc}"
 
+    # 先执行 IPLeak 解析器采样，避免与 5 个辅助 DoH 请求同时争抢高延迟链式代理带宽
+    try:
+        resolver_detection = probe_dns_resolvers(timeout, sample_count)
+    except Exception as exc:
+        resolver_detection = DNSResolverReport(
+            summary="DNS 采样失败", requested_samples=sample_count,
+            reasons=[f"{type(exc).__name__}: {exc}"],
+        )
+
     targets = [
         ("cloudflare", "Cloudflare IP DoH", "https://1.1.1.1/dns-query?name=example.com&type=A"),
         ("cloudflare", "Cloudflare 域名 DoH", "https://cloudflare-dns.com/dns-query?name=example.com&type=A"),
@@ -1339,11 +1827,10 @@ def check_dns_reachability(
         ("google_ecs", "Google ECS", "https://dns.google/resolve?name=o-o.myaddr.l.google.com&type=TXT"),
     ]
     results = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(targets) + 2) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(targets) + 1) as pool:
         futures = [pool.submit(test_single_doh_endpoint, *target, proxy_url, timeout)
                    for target in targets]
         trace_future = pool.submit(check_cf_1111_trace, proxy_url, timeout)
-        resolver_future = pool.submit(probe_dns_resolvers, timeout, sample_count)
         for target, future in zip(targets, futures):
             try:
                 results.append(future.result())
@@ -1353,13 +1840,6 @@ def check_dns_reachability(
             trace = trace_future.result()
         except Exception as exc:
             trace = ExitInfo(error=str(exc))
-        try:
-            resolver_detection = resolver_future.result()
-        except Exception as exc:
-            resolver_detection = DNSResolverReport(
-                summary="DNS 采样失败", requested_samples=sample_count,
-                reasons=[f"{type(exc).__name__}: {exc}"],
-            )
 
     def valid_answer(result: DoHEndpointResult) -> bool:
         return (result.reachable and result.has_valid_public_answer
@@ -1401,8 +1881,13 @@ def check_dns_reachability(
     else:
         doh_status = WARN
         doh_summary = "DoH 待确认"
+
+    summary = resolver_detection.summary
+    if resolver_detection.status == PASS and google_aligned is True:
+        summary = f"{summary} | ECS 一致"
+
     return DNSReport(
-        status=resolver_detection.status, summary=resolver_detection.summary,
+        status=resolver_detection.status, summary=summary,
         system_dns_status=resolver_detection.status, resolver_detection=resolver_detection,
         doh_status=doh_status, doh_summary=doh_summary, doh_reasons=failures + uncertainties,
         cloudflare_doh_ok=cf_ok, google_doh_ok=google_ok,
@@ -1416,7 +1901,7 @@ def check_dns_reachability(
 
 
 # ============================================================================
-# 方案 B：终端等宽对齐与逐步实时渲染
+# 终端等宽对齐与逐步实时渲染
 # ============================================================================
 
 def char_display_width(ch: str) -> int:
@@ -1504,11 +1989,18 @@ def aggregate_status(statuses: List[str]) -> str:
     return PASS
 
 
-def evaluate_exit_country(info: ExitInfo) -> CheckResult:
+def evaluate_exit_country(info: ExitInfo, warn_datacenter: bool = False) -> CheckResult:
     if not info.success or classify_address(info.ip)[0] != "PUBLIC":
         return CheckResult(WARN, "出口获取失败", [info.error or "没有有效公网出口"])
     country = normalize_country(info.country)
-    summary = f"{info.ip} ({country if country in COUNTRY_CODES else '归属未知'})"
+    base = f"{info.ip} ({country if country in COUNTRY_CODES else '归属未知'})"
+    extras = []
+    if info.asn:
+        extras.append(info.asn)
+    if info.ip_type_label:
+        extras.append(f"[{info.ip_type_label}]")
+    summary = f"{base} | {' '.join(extras)}" if extras else base
+
     status = country_status(country)
     if country not in COUNTRY_CODES:
         return CheckResult(WARN, summary, ["国家/地区归属缺失或无效"])
@@ -1516,6 +2008,10 @@ def evaluate_exit_country(info: ExitInfo) -> CheckResult:
         return CheckResult(FAIL, summary, [f"检出 {country} 公网地址"])
     if status == WARN:
         return CheckResult(WARN, summary, [f"归属 {country}：非 US、CN/HK 地区"])
+    if info.ip_type == "WARP":
+        return CheckResult(WARN, summary, ["检出 Cloudflare WARP/代理出口，访问 Claude 易触发人机验证或风控"])
+    if warn_datacenter and info.ip_type == "IDC":
+        return CheckResult(WARN, summary, [f"出口属于云机房/IDC ({info.asn or info.org})，已开启严格属性检查"])
     return CheckResult(status, summary)
 
 
@@ -1539,22 +2035,24 @@ def dns_sample_count(value: str) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="出口 IP / STUN 采样 / IPv6 / DNS 解析器统一地域检查",
+        description="出口 IP 纯净度 / Claude 专属链路 / STUN 防漏 / IPv6 / DNS 解析器统一检查",
         epilog=(REGION_POLICY + "。返回码: 0=全部正常, 1=存在报错, 2=存在警告（无报错）。"
                 "按路由器关闭 IPv6 的设置，本机无路由且未测得 IPv6 出口时正常。"
-                "DNS 使用 IPLeak 采样本机解析/TUN 路径；浏览器独立安全 DNS 未测；"
-                "DoH 仅作辅助诊断。JSON schema_version=3，状态为 PASS/FAIL/WARN。"),
+                "DNS 使用 IPLeak 并发采样本机解析/TUN 路径；DoH 仅作辅助诊断。"
+                f"JSON schema_version={SCHEMA_VERSION}，状态为 PASS/FAIL/WARN。"),
     )
     parser.add_argument("--expect-country", type=lambda value: value.strip().upper(),
                         choices=[NORMAL_COUNTRY], default=NORMAL_COUNTRY,
-                        help="兼容旧命令，仅接受 US；四项统一使用固定地域规则")
+                        help="兼容旧命令，仅接受 US；统一使用固定地域规则")
     parser.add_argument("--proxy", help="HTTP/HTTPS 代理地址，例如 http://127.0.0.1:7890")
     parser.add_argument("--candidate", action="append", dest="candidates", default=[],
                         help="附加实际 ICE candidate 或公网地址样本；不表示浏览器候选已采集完整")
-    parser.add_argument("--timeout", type=positive_timeout, default=4.0,
-                        help="每次 socket 操作超时秒数，默认 4.0；不是整次检测时限")
+    parser.add_argument("--timeout", type=positive_timeout, default=DEFAULT_TIMEOUT,
+                        help=f"每次 socket 操作超时秒数，默认 {DEFAULT_TIMEOUT}；不是整次检测时限")
     parser.add_argument("--dns-samples", type=dns_sample_count, default=DNS_DEFAULT_SAMPLES,
-                        help="IPLeak 随机域名采样次数，默认 5，可设 1～20；不走 HTTP 代理，保留 TUN")
+                        help=f"IPLeak 随机域名并发采样次数，默认 {DNS_DEFAULT_SAMPLES}，可设 1～20")
+    parser.add_argument("--warn-datacenter", action="store_true",
+                        help="当主出口识别为常见云机房/IDC ASN 时发出警告（默认仅展示标签）")
     parser.add_argument("--require-no-ipv6", action="store_true",
                         help=argparse.SUPPRESS)
     parser.add_argument("--json", action="store_true", help="输出完整结构化报告")
@@ -1572,34 +2070,42 @@ def main() -> int:
 
     if not args.json:
         print_table_header()
-    begin(1, "出口 IP 与归属")
+
+    begin(1, "出口 IP 与属性")
     exit_info = detect_exit_ip(proxy_url=args.proxy, timeout=args.timeout)
-    exit_check = evaluate_exit_country(exit_info)
-    emit(1, "出口 IP 与归属", exit_check, "地域规则")
+    exit_check = evaluate_exit_country(exit_info, warn_datacenter=args.warn_datacenter)
+    emit(1, "出口 IP 与属性", exit_check, "地域/纯净度")
 
-    begin(2, "STUN / ICE 采样")
+    begin(2, "Claude 专属链路")
+    claude_route = check_claude_routing(exit_info, proxy_url=args.proxy, timeout=args.timeout)
+    emit(2, "Claude 专属链路", claude_route, "分流一致性")
+
+    begin(3, "STUN / ICE 防漏")
     webrtc = check_webrtc_leak(exit_info, args.candidates, timeout=args.timeout)
-    emit(2, "STUN / ICE 采样", webrtc, "地域规则")
+    emit(3, "STUN / ICE 防漏", webrtc, "地域/防漏")
 
-    begin(3, "IPv6 路径检查")
-    _, ipv6 = check_ipv6_exposure(exit_info, args.proxy, args.timeout)
-    emit(3, "IPv6 路径检查", ipv6, "地域规则")
+    begin(4, "IPv6 路径检查")
+    _, ipv6 = check_ipv6_exposure(exit_info, args.proxy, min(args.timeout, 3.0))
+    emit(4, "IPv6 路径检查", ipv6, "地域规则")
 
-    begin(4, "DNS 解析器采样")
+    begin(5, "DNS 解析器采样")
     dns = check_dns_reachability(exit_info, args.proxy, args.timeout,
-                                sample_count=args.dns_samples)
-    emit(4, "DNS 解析器采样", dns, "地域规则")
+                                 sample_count=args.dns_samples)
+    emit(5, "DNS 解析器采样", dns, "地域/防漏")
 
-    statuses = [exit_check.status, webrtc.status, ipv6.status, dns.status]
+    statuses = [exit_check.status, claude_route.status, webrtc.status, ipv6.status, dns.status]
     overall = aggregate_status(statuses)
     return_code = EXIT_CODES[overall]
     if args.json:
         payload: Dict[str, Any] = {
-            "schema_version": 3, "status": overall, "region_policy": REGION_POLICY,
+            "schema_version": SCHEMA_VERSION, "status": overall, "region_policy": REGION_POLICY,
             "all_passed": overall == PASS, "return_code": return_code,
             "exit_ip_check": asdict(exit_check),
-            "exit_ip": asdict(exit_info), "webrtc_leak": asdict(webrtc),
-            "ipv6_exposure": asdict(ipv6), "dns_leak_approx": asdict(dns),
+            "exit_ip": asdict(exit_info),
+            "claude_routing": asdict(claude_route),
+            "webrtc_leak": asdict(webrtc),
+            "ipv6_exposure": asdict(ipv6),
+            "dns_leak_approx": asdict(dns),
         }
         print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
     else:

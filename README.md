@@ -78,21 +78,23 @@ bash install.sh --prefix "$HOME/.local" --no-path
 ```sh
 ccguard-check
 ccguard-check --json
-ccguard-check --timeout 6 --dns-samples 3
+ccguard-check --timeout 6 --dns-samples 4
+ccguard-check --warn-datacenter
 ccguard-check --proxy http://127.0.0.1:7890
 ccguard-check --help
 ```
 
-默认显示四项结果，异常项展开原因：
+默认显示五项结果，异常项展开原因：
 
 | 检查项 | 检查范围 |
 | --- | --- |
-| 出口 IP 与归属 | HTTP/HTTPS 路径采样得到的出口 IP 和地域。 |
-| STUN / ICE | UDP STUN 采样，以及通过 `--candidate` 附加的 ICE 地址样本。 |
-| IPv6 | 本机 IPv6 路由和默认/代理路径的 IPv6 出口。 |
-| DNS 解析器 | 通过 IPLeak 随机域名采样实际递归解析器，再核验 IP 归属。 |
+| 出口 IP 与属性 | HTTP/HTTPS 主出口 IP、地域与 ASN 属性标签（`ISP/商宽`、`云机房/IDC`、`WARP/代理`）。 |
+| Claude 专属链路 | 实测 `claude.ai` 与 `api.anthropic.com` 边缘地域、`warp=off` 状态及与主出口的分流一致性。 |
+| STUN / ICE 防漏 | UDP STUN（含国内分流防漏样本与单次重传）、RFC 5389 TCP STUN，以及 `--candidate` 样本。 |
+| IPv6 路径检查 | 本机 IPv6 路由和默认/代理路径的 IPv6 出口。 |
+| DNS 解析器采样 | 并发通过 IPLeak 随机域名采样实际递归解析器，经双源（IPLeak + ipinfo）核验归属与 ECS 一致性。 |
 
-**内置地域规则是个人策略：US 正常，CN/HK 报错，其他地域或证据不足警告。**
+**内置地域规则是个人策略：US 正常，CN/HK 报错，其他地域、WARP 开启、分流不一致或证据不足警告。**
 
 | 状态 | `ccguard-check` 返回码 |
 | --- | --- |
@@ -104,7 +106,7 @@ IPv6 按“路由器已关闭 IPv6”的个人设置处理：本机明确无 IPv
 
 这些结果只代表本次采样，不保证浏览器、所有应用或后续网络状态一致，也不代表 Claude 服务一定接受该出口。脚本不自动采集浏览器 ICE 或独立安全 DNS；DoH 查询仅作辅助诊断。DNS 采样不使用 HTTP 代理，仍受系统解析和 TUN 路由影响。检查会访问第三方 IP、DNS 和 STUN 服务。
 
-`--timeout` 是每次网络操作的超时，不是整次检查的总时限；JSON 报告使用 `schema_version=3`。
+`--timeout` 是每次网络操作的超时（默认 `5.0` 秒），不是整次检查的总时限；JSON 报告使用 `schema_version=4`。
 
 ## 启动 Claude
 
